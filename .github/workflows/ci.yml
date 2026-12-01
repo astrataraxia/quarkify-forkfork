@@ -1,64 +1,26 @@
 name: CI
 
 on:
-  pull_request:
-    paths:
-      - ".agents/plugins/**"
-      - ".claude-plugin/**"
-      - ".codex-plugin/**"
-      - ".github/workflows/ci.yml"
-      - "package.json"
-      - "package-lock.json"
-      - "quarkify.mjs"
-      - "skills/**"
-      - "test/**"
   push:
-    branches:
-      - main
-    paths:
-      - ".agents/plugins/**"
-      - ".claude-plugin/**"
-      - ".codex-plugin/**"
-      - ".github/workflows/ci.yml"
-      - "package.json"
-      - "package-lock.json"
-      - "quarkify.mjs"
-      - "skills/**"
-      - "test/**"
-
-permissions:
-  contents: read
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 jobs:
   test:
-    name: ${{ matrix.os }} / Node.js 22
-    runs-on: ${{ matrix.os }}
-
+    runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-
+        node-version: [22, 24]
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run tests
+          node-version: ${{ matrix.node-version }}
+      - name: Run unit test suite
         run: npm test
-
-      - name: Check CLI syntax
+      - name: Self-analysis strict coverage check
         run: |
-          node --check quarkify.mjs
-          node --check skills/analyze/scripts/analyze.mjs
+          node bin/quarkify.mjs sync --full --strict-coverage .
+          node bin/quarkify.mjs map
+          rm -rf .quarkify

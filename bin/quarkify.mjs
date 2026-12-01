@@ -14,14 +14,16 @@
  *   quarkify setup [--targets agy,claude,codex] [--home <dir>] [--uninstall]
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, symlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { analyze } from '../skills/analyze/scripts/analyze.mjs';
+import { analyze, discoverSourceFiles } from '../skills/analyze/scripts/analyze.mjs';
+import { computeEngineHash } from '../src/engine-hash.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,6 +56,7 @@ function parseFlags(argv) {
     dir: null,
     noSync: false,
     full: false,
+    indexOnly: false,
     depth: null,
     strictCoverage: false,
     top: 10,
@@ -73,6 +76,7 @@ function parseFlags(argv) {
     const arg = argv[i];
     if (arg === '--no-sync') { flags.noSync = true; continue; }
     if (arg === '--full') { flags.full = true; continue; }
+    if (arg === '--index-only') { flags.indexOnly = true; continue; }
     if (arg === '--strict-coverage') { flags.strictCoverage = true; continue; }
     if (arg === '--print') { flags.print = true; continue; }
     if (arg === '--include-tests') { flags.includeTests = true; continue; }
@@ -107,27 +111,75 @@ async function resolveProjectRoot(dirArg) {
   return realpath(path.resolve(dirArg || process.cwd()));
 }
 
-async function ensureIndex(projectRoot, { noSync = false, full = false, depth = null, strictCoverage = false, quiet = true } = {}) {
+let cachedEngineHash = null;
+async function getEngineHash() {
+  if (cachedEngineHash) return cachedEngineHash;
+  cachedEngineHash = computeEngineHash(REPO_ROOT);
+  return cachedEngineHash;
+}
+
+async function isIndexFreshInProcess(projectRoot, outputDir, { requireViewer = false } = {}) {
+  const manifestPath = path.join(outputDir, '.quarkify-manifest.json');
+  const required = [
+    manifestPath,
+    path.join(outputDir, 'symbols.tsv'),
+    path.join(outputDir, 'graph.json'),
+    path.join(outputDir, 'ai_context_guide.txt'),
+  ];
+  if (requireViewer) required.push(path.join(outputDir, 'index.html'));
+  if (!required.every((p) => fs.existsSync(p))) return false;
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!manifest || manifest.manifestVersion !== 1 || !manifest.files || typeof manifest.files !== 'object') {
+    return false;
+  }
+
+  const engineHash = await getEngineHash();
+  if (manifest.engineHash !== engineHash) return false;
+
+  const discovered = await discoverSourceFiles(projectRoot);
+  const manifestKeys = Object.keys(manifest.files);
+  if (discovered.length !== manifestKeys.length) return false;
+
+  for (const rel of discovered) {
+    const entry = manifest.files[rel];
+    if (!entry || typeof entry.mtimeMs !== 'number' || typeof entry.size !== 'number') return false;
+    try {
+      const st = await stat(path.join(projectRoot, rel));
+      if (st.mtimeMs !== entry.mtimeMs || st.size !== entry.size) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function ensureIndex(projectRoot, { noSync = false, full = false, depth = null, strictCoverage = false, indexOnly = false, requireViewer = false, quiet = true } = {}) {
   const outputDir = path.join(projectRoot, '.quarkify', 'output');
   const symbolsPath = path.join(outputDir, 'symbols.tsv');
+  const graphPath = path.join(outputDir, 'graph.json');
   const viewerPath = path.join(outputDir, 'index.html');
   const guidePath = path.join(outputDir, 'ai_context_guide.txt');
 
-  if (!noSync || !fs.existsSync(symbolsPath)) {
-    const res = await analyze(projectRoot, { depth, full, strictCoverage, quiet });
-    if (!res) {
-      throw new Error('Quarkify analysis failed.');
+  if (!full && !depth && !strictCoverage && !indexOnly) {
+    if (noSync && fs.existsSync(symbolsPath) && (!requireViewer || fs.existsSync(viewerPath))) {
+      return { projectRoot, outputDir, symbols: symbolsPath, graph: graphPath, viewer: viewerPath, guide: guidePath };
     }
-    return res;
+    if (!noSync && (await isIndexFreshInProcess(projectRoot, outputDir, { requireViewer }))) {
+      return { projectRoot, outputDir, symbols: symbolsPath, graph: graphPath, viewer: viewerPath, guide: guidePath };
+    }
   }
 
-  return {
-    projectRoot,
-    outputDir,
-    symbols: symbolsPath,
-    viewer: viewerPath,
-    guide: guidePath,
-  };
+  const res = await analyze(projectRoot, { depth, full, strictCoverage, indexOnly, quiet });
+  if (!res) {
+    throw new Error('Quarkify analysis failed.');
+  }
+  return { ...res, graph: graphPath };
 }
 
 async function loadSymbols(symbolsPath) {
@@ -187,6 +239,7 @@ async function cmdSync(positional, flags) {
     depth: flags.depth,
     full: flags.full,
     strictCoverage: flags.strictCoverage,
+    indexOnly: flags.indexOnly,
     quiet: false,
   });
   if (res) {
@@ -195,17 +248,20 @@ async function cmdSync(positional, flags) {
 }
 
 function isTestFile(relPath) {
-  return /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|Tests?\.cs$/i.test(relPath);
+  return /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|Tests?\.cs$|_test\.(?:go|rs)$/i.test(relPath);
 }
 
 function isEntrypointFile(relPath) {
   const base = path.basename(relPath).toLowerCase();
   return (
     base === 'program.cs' ||
+    base === 'main.go' ||
+    base === 'main.rs' ||
+    base === 'lib.rs' ||
     base.endsWith('endpoints.cs') ||
     base.endsWith('.cshtml.cs') ||
     /^route\.(?:ts|tsx|js|jsx|mjs)$/.test(base) ||
-    /^(?:page|layout|main|app|server)\.(?:ts|tsx|js|jsx|mjs|py|rb|cs)$/.test(base)
+    /^(?:page|layout|main|app|server)\.(?:ts|tsx|js|jsx|mjs|py|rb|cs|go|rs)$/.test(base)
   );
 }
 
@@ -394,6 +450,25 @@ async function resolveEdgeDir(dirPath, outputDir, byQuarkPath) {
   return out.sort((a, b) => a.label.localeCompare(b.label));
 }
 
+async function loadGraphEdges(graphPath) {
+  if (!graphPath || !fs.existsSync(graphPath)) return null;
+  try {
+    const parsed = JSON.parse(await readFile(graphPath, 'utf8'));
+    if (!parsed || !Array.isArray(parsed.edges)) return null;
+    const outgoing = new Map();
+    const incoming = new Map();
+    for (const edge of parsed.edges) {
+      if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+      outgoing.get(edge.from).push({ target: edge.to, ambiguous: Boolean(edge.ambiguous) });
+      if (!incoming.has(edge.to)) incoming.set(edge.to, []);
+      incoming.get(edge.to).push({ target: edge.from, ambiguous: Boolean(edge.ambiguous) });
+    }
+    return { outgoing, incoming };
+  } catch {
+    return null;
+  }
+}
+
 async function cmdRefs(positional, flags) {
   const query = positional[0];
   if (!query) throw new Error('Usage: quarkify refs <symbol> [--dir <path>] [--no-sync]');
@@ -401,6 +476,7 @@ async function cmdRefs(positional, flags) {
   const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
   const symbols = await loadSymbols(info.symbols);
   const byQuarkPath = new Map(symbols.map((s) => [s.quarkPath, s]));
+  const graph = await loadGraphEdges(info.graph);
 
   const matches = matchSymbols(symbols, query);
   if (matches.length === 0) {
@@ -411,9 +487,27 @@ async function cmdRefs(positional, flags) {
   const shown = matches.slice(0, 10);
   for (const sym of shown) {
     console.log(`## ${sym.qualifiedName} (${sym.file}:${sym.lines}, ${sym.kind}, ${sym.role})`);
-    const symDir = path.join(info.outputDir, sym.quarkPath);
-    const calls = await resolveEdgeDir(path.join(symDir, 'calls'), info.outputDir, byQuarkPath);
-    const calledBy = await resolveEdgeDir(path.join(symDir, 'called_by'), info.outputDir, byQuarkPath);
+    let calls;
+    let calledBy;
+    if (graph) {
+      const toEdgeList = (list) =>
+        (list || [])
+          .map((e) => {
+            const targetSym = byQuarkPath.get(e.target) || null;
+            return {
+              label: targetSym ? targetSym.qualifiedName : e.target,
+              ambiguous: e.ambiguous,
+              sym: targetSym,
+            };
+          })
+          .sort((a, b) => a.label.localeCompare(b.label));
+      calls = toEdgeList(graph.outgoing.get(sym.quarkPath));
+      calledBy = toEdgeList(graph.incoming.get(sym.quarkPath));
+    } else {
+      const symDir = path.join(info.outputDir, sym.quarkPath);
+      calls = await resolveEdgeDir(path.join(symDir, 'calls'), info.outputDir, byQuarkPath);
+      calledBy = await resolveEdgeDir(path.join(symDir, 'called_by'), info.outputDir, byQuarkPath);
+    }
 
     console.log(`calls (${calls.length}):`);
     if (calls.length === 0) console.log('  (none)');
@@ -523,7 +617,7 @@ async function cmdRead(positional, flags) {
 
 async function cmdOpen(positional, flags) {
   const root = await resolveProjectRoot(flags.dir || positional[0]);
-  const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
+  const info = await ensureIndex(root, { noSync: flags.noSync, requireViewer: true, quiet: true });
   const viewerUrl = pathToFileURL(info.viewer).href;
   console.log(`Viewer: ${info.viewer}`);
   console.log(`URL:    ${viewerUrl}`);

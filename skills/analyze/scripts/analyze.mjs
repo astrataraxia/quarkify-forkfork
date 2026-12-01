@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SUPPORTED_EXTENSIONS = new Set([
-  '.cc', '.cpp', '.cs', '.cu', '.cuh', '.cxx', '.h', '.hpp', '.java', '.js', '.jsx',
-  '.cjs', '.m', '.metal', '.mjs', '.mm', '.ptx', '.py', '.rb', '.ts', '.tsx', '.zig',
+  '.cc', '.cpp', '.cs', '.cu', '.cuh', '.cxx', '.go', '.h', '.hpp', '.java', '.js', '.jsx',
+  '.cjs', '.m', '.metal', '.mjs', '.mm', '.ptx', '.py', '.rb', '.rs', '.ts', '.tsx', '.zig',
 ]);
 
 const IGNORED_DIRECTORIES = new Set([
@@ -104,7 +104,7 @@ function parseAnalyzeArgs(args) {
 
 export async function analyze(projectRoot = process.cwd(), options = {}) {
   assertSupportedNode();
-  const { depth = null, full = false, strictCoverage = false, quiet = false } = options;
+  const { depth = null, full = false, strictCoverage = false, indexOnly = false, quiet = false } = options;
   const root = await realpath(path.resolve(projectRoot));
   await assertDirectory(root);
 
@@ -140,6 +140,7 @@ export async function analyze(projectRoot = process.cwd(), options = {}) {
   if (depth) cliArgs.push('--depth', depth);
   if (full) cliArgs.push('--full');
   if (strictCoverage) cliArgs.push('--strict-coverage');
+  if (indexOnly) cliArgs.push('--index-only');
   cliArgs.push(configPath);
 
   await writeFile(configPath, `${config}\n`, { encoding: 'utf8', mode: 0o600 });

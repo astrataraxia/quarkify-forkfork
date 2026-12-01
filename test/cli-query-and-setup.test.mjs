@@ -122,3 +122,23 @@ test('quarkify setup symlinks global skills and cleanly uninstalls them', async 
     await assert.rejects(() => lstat(claudeLink), { code: 'ENOENT' });
   });
 });
+
+test('quarkify sync --index-only skips HTML/symlinks and quarkify open generates HTML lazily', async () => {
+  await withTempWorkspace(async (projectRoot) => {
+    await mkdir(path.join(projectRoot, 'src'), { recursive: true });
+    await writeFile(path.join(projectRoot, 'src', 'app.ts'), 'export function ping() { return 1; }\n');
+
+    const syncRes = runBin(['sync', '--index-only', projectRoot], projectRoot);
+    assert.equal(syncRes.status, 0, syncRes.stderr || syncRes.stdout);
+    const outDir = path.join(projectRoot, '.quarkify', 'output');
+    assert.equal((await readFile(path.join(outDir, 'symbols.tsv'), 'utf8')).includes('ping'), true);
+    assert.equal((await readFile(path.join(outDir, 'graph.json'), 'utf8')).includes('"edges"'), true);
+    await assert.rejects(() => lstat(path.join(outDir, 'index.html')), { code: 'ENOENT' });
+
+    const openRes = runBin(['open', '--print'], projectRoot);
+    assert.equal(openRes.status, 0, openRes.stderr || openRes.stdout);
+    const html = await readFile(path.join(outDir, 'index.html'), 'utf8');
+    assert.match(html, /hide-tests/);
+    assert.match(html, /copy-cmd/);
+  });
+});

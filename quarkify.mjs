@@ -37,6 +37,8 @@ import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
+import { computeEngineHash as computeRepoEngineHash } from './src/engine-hash.mjs';
+import { blankGenerics, countDelimiters, stripCStyleCode, stripGenerics } from './src/parsers/strip.mjs';
 
 // ─── CLI / 컨피그 로드 (Load CLI / Config) ───
 const cli = parseCliArgs(process.argv.slice(2));
@@ -84,6 +86,7 @@ function parseCliArgs(args) {
   let allowExecutableConfig = false;
   let strictCoverage = false;
   let full = false;
+  let indexOnly = false;
   let depth = 'symbol';
   let depthExplicit = false;
   let hookAction = null;
@@ -98,6 +101,8 @@ function parseCliArgs(args) {
       strictCoverage = true;
     } else if (arg === '--full') {
       full = true;
+    } else if (arg === '--index-only') {
+      indexOnly = true;
     } else if (arg === '--depth' || arg.startsWith('--depth=')) {
       const val = arg === '--depth' ? args[++i] : arg.slice('--depth='.length);
       if (val !== 'symbol' && val !== 'stmt') {
@@ -144,6 +149,7 @@ function parseCliArgs(args) {
     allowExecutableConfig,
     strictCoverage,
     full,
+    indexOnly,
     depth,
     depthExplicit,
     hookAction: null,
@@ -390,350 +396,6 @@ function classifyPtxArg(raw, opcode) {
   return { kind: 'other', value: r, type: '' };
 }
 
-const REGEX_PREFIX_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'of',
-  'instanceof', 'new', 'else', 'yield', 'await', 'do', 'export', 'default',
-]);
-
-// Strip comments, string literals, and (for JS/TS) template literals / regex literals
-// or (for C#) preprocessor lines / raw / verbatim / interpolated strings
-// while preserving exact character length and every '\n' so line numbers stay 1:1.
-function stripCStyleCode(text, { isJs = false, isCs = false, hashComments = false } = {}) {
-  const n = text.length;
-  const out = new Array(n);
-  let i = 0;
-  let prevType = 'exprStart'; // 'exprStart' | 'exprEnd'
-  const templateStack = []; // brace depth inside ${...} for active JS template literals
-  const csInterpStack = []; // { braceDepth, verbatim } for active C# $"..." / $@"..." strings
-
-  const scanTemplateText = () => {
-    while (i < n) {
-      const ch = text[i];
-      if (ch === '\\') {
-        out[i] = ' ';
-        if (i + 1 < n) {
-          out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
-          i += 2;
-        } else {
-          i++;
-        }
-        continue;
-      }
-      if (ch === '`') {
-        out[i++] = ' ';
-        prevType = 'exprEnd';
-        return;
-      }
-      if (ch === '$' && text[i + 1] === '{') {
-        out[i++] = ' ';
-        out[i++] = ' ';
-        templateStack.push(0);
-        prevType = 'exprStart';
-        return;
-      }
-      out[i++] = ch === '\n' ? '\n' : ' ';
-    }
-  };
-
-  const scanCsStringText = (verbatim, interpolated) => {
-    while (i < n) {
-      const ch = text[i];
-      if (!verbatim && ch === '\\') {
-        out[i] = ' ';
-        if (i + 1 < n) {
-          out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
-          i += 2;
-        } else {
-          i++;
-        }
-        continue;
-      }
-      if (verbatim && ch === '"' && text[i + 1] === '"') {
-        out[i++] = ' ';
-        out[i++] = ' ';
-        continue;
-      }
-      if (ch === '"') {
-        out[i++] = '"';
-        prevType = 'exprEnd';
-        return;
-      }
-      if (interpolated && ch === '{') {
-        if (text[i + 1] === '{') {
-          out[i++] = ' ';
-          out[i++] = ' ';
-          continue;
-        }
-        out[i++] = ' ';
-        csInterpStack.push({ braceDepth: 0, verbatim });
-        prevType = 'exprStart';
-        return;
-      }
-      if (interpolated && ch === '}' && text[i + 1] === '}') {
-        out[i++] = ' ';
-        out[i++] = ' ';
-        continue;
-      }
-      out[i++] = ch === '\n' ? '\n' : ' ';
-    }
-  };
-
-  while (i < n) {
-    const c = text[i];
-
-    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
-      out[i++] = c;
-      continue;
-    }
-
-    if (c === '/' && text[i + 1] === '/') {
-      out[i++] = ' ';
-      out[i++] = ' ';
-      while (i < n && text[i] !== '\n') out[i++] = ' ';
-      continue;
-    }
-
-    if (c === '/' && text[i + 1] === '*') {
-      out[i++] = ' ';
-      out[i++] = ' ';
-      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
-        out[i] = text[i] === '\n' ? '\n' : ' ';
-        i++;
-      }
-      if (i < n) { out[i++] = ' '; out[i++] = ' '; }
-      continue;
-    }
-
-    if (hashComments && c === '#') {
-      out[i++] = ' ';
-      while (i < n && text[i] !== '\n') out[i++] = ' ';
-      continue;
-    }
-
-    if (isCs && c === '#') {
-      let k = i - 1;
-      while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k--;
-      if (k < 0 || text[k] === '\n') {
-        out[i++] = ' ';
-        while (i < n && text[i] !== '\n') out[i++] = ' ';
-        continue;
-      }
-    }
-
-    if (isCs) {
-      let p = i;
-      while (p < n && text[p] === '$') p++;
-      if (text[p] === '"' && text[p + 1] === '"' && text[p + 2] === '"') {
-        let q = p;
-        while (q < n && text[q] === '"') q++;
-        const quoteLen = q - p;
-        while (i < q) out[i++] = ' ';
-        while (i < n) {
-          if (text[i] === '"') {
-            let run = 0;
-            while (i + run < n && text[i + run] === '"') run++;
-            if (run >= quoteLen) {
-              for (let r = 0; r < quoteLen; r++) out[i++] = ' ';
-              break;
-            }
-          }
-          out[i] = text[i] === '\n' ? '\n' : ' ';
-          i++;
-        }
-        prevType = 'exprEnd';
-        continue;
-      }
-
-      if ((c === '$' && text[i + 1] === '@' && text[i + 2] === '"') ||
-          (c === '@' && text[i + 1] === '$' && text[i + 2] === '"')) {
-        out[i++] = ' ';
-        out[i++] = ' ';
-        out[i++] = '"';
-        scanCsStringText(true, true);
-        continue;
-      }
-      if (c === '@' && text[i + 1] === '"') {
-        out[i++] = ' ';
-        out[i++] = '"';
-        scanCsStringText(true, false);
-        continue;
-      }
-      if (c === '$' && text[i + 1] === '"') {
-        out[i++] = ' ';
-        out[i++] = '"';
-        scanCsStringText(false, true);
-        continue;
-      }
-    }
-
-    if (c === '"' || c === "'") {
-      const quote = c;
-      out[i++] = quote;
-      while (i < n) {
-        const ch = text[i];
-        if (ch === '\\') {
-          out[i] = ' ';
-          if (i + 1 < n) {
-            out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
-            i += 2;
-          } else {
-            i++;
-          }
-          continue;
-        }
-        if (ch === quote) {
-          out[i++] = quote;
-          break;
-        }
-        out[i++] = ch === '\n' ? '\n' : ' ';
-      }
-      prevType = 'exprEnd';
-      continue;
-    }
-
-    if (isJs && c === '`') {
-      out[i++] = ' ';
-      scanTemplateText();
-      continue;
-    }
-
-    if (isJs && c === '/' && prevType === 'exprStart' && text[i - 1] !== '<' && text[i + 1] !== '>') {
-      let look = i + 1;
-      let inCls = false;
-      let hasClosingSlash = false;
-      while (look < n && text[look] !== '\n') {
-        const lch = text[look];
-        if (lch === '\\') { look += 2; continue; }
-        if (lch === '[') { inCls = true; look++; continue; }
-        if (lch === ']' && inCls) { inCls = false; look++; continue; }
-        if (lch === '/' && !inCls) { hasClosingSlash = true; break; }
-        look++;
-      }
-      if (hasClosingSlash) {
-        out[i++] = ' ';
-        let inClass = false;
-        while (i < n) {
-          const ch = text[i];
-          if (ch === '\n') { out[i++] = '\n'; break; }
-          if (ch === '\\') {
-            out[i] = ' ';
-            if (i + 1 < n && text[i + 1] !== '\n') { out[i + 1] = ' '; i += 2; }
-            else i++;
-            continue;
-          }
-          if (ch === '[') { inClass = true; out[i++] = ' '; continue; }
-          if (ch === ']' && inClass) { inClass = false; out[i++] = ' '; continue; }
-          if (ch === '/' && !inClass) { out[i++] = ' '; break; }
-          out[i++] = ' ';
-        }
-        while (i < n && /[a-zA-Z]/.test(text[i])) out[i++] = ' ';
-        prevType = 'exprEnd';
-        continue;
-      }
-    }
-
-    if (isJs && templateStack.length > 0) {
-      if (c === '{') {
-        templateStack[templateStack.length - 1]++;
-        out[i++] = c;
-        prevType = 'exprStart';
-        continue;
-      }
-      if (c === '}') {
-        if (templateStack[templateStack.length - 1] === 0) {
-          templateStack.pop();
-          out[i++] = ' ';
-          scanTemplateText();
-          continue;
-        }
-        templateStack[templateStack.length - 1]--;
-        out[i++] = c;
-        prevType = 'exprStart';
-        continue;
-      }
-    }
-
-    if (isCs && csInterpStack.length > 0) {
-      const top = csInterpStack[csInterpStack.length - 1];
-      if (c === '{') {
-        top.braceDepth++;
-        out[i++] = c;
-        prevType = 'exprStart';
-        continue;
-      }
-      if (c === '}') {
-        if (top.braceDepth === 0) {
-          csInterpStack.pop();
-          out[i++] = ' ';
-          scanCsStringText(top.verbatim, true);
-          continue;
-        }
-        top.braceDepth--;
-        out[i++] = c;
-        prevType = 'exprStart';
-        continue;
-      }
-    }
-
-    if (/[A-Za-z0-9_$]/.test(c)) {
-      const start = i;
-      while (i < n && /[A-Za-z0-9_$]/.test(text[i])) {
-        out[i] = text[i];
-        i++;
-      }
-      const word = text.slice(start, i);
-      prevType = REGEX_PREFIX_KEYWORDS.has(word) ? 'exprStart' : 'exprEnd';
-      continue;
-    }
-
-    out[i++] = c;
-    if (c === ')' || c === ']') {
-      prevType = 'exprEnd';
-    } else if (c === '+' && text[i] === '+') {
-      out[i++] = '+';
-      prevType = 'exprEnd';
-    } else if (c === '-' && text[i] === '-') {
-      out[i++] = '-';
-      prevType = 'exprEnd';
-    } else {
-      prevType = 'exprStart';
-    }
-  }
-
-  return out.join('');
-}
-
-function stripGenerics(s) {
-  let prev = s;
-  while (true) {
-    const next = prev.replace(/<[^<>]*>/g, '');
-    if (next === prev) return next;
-    prev = next;
-  }
-}
-
-function blankGenerics(s) {
-  let prev = s;
-  while (true) {
-    const next = prev.replace(/<[^<>]*>/g, (m) => ' '.repeat(m.length));
-    if (next === prev) return next;
-    prev = next;
-  }
-}
-
-function countDelimiters(line) {
-  let braceDelta = 0;
-  let parenDelta = 0;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (c === '{') braceDelta++;
-    else if (c === '}') braceDelta--;
-    else if (c === '(') parenDelta++;
-    else if (c === ')') parenDelta--;
-  }
-  return { braceDelta, parenDelta };
-}
-
 // ─── Zig struct 필드 파서 (Zig Struct Field Parser) ───
 function parseZigStructFields(body) {
   const fields = [];
@@ -947,6 +609,40 @@ function parseCSharpPrimaryConstructorParams(rawHeader, typeName) {
         name: pm[2].trim(),
         default: defaultVal,
       });
+    }
+  }
+  return fields;
+}
+
+function parseRustStructFields(body) {
+  const fields = [];
+  const cleanLines = stripCStyleCode(body, { isRs: true }).split('\n');
+  let braceDepth = 0;
+  for (const raw of cleanLines) {
+    const clean = raw.trim();
+    const atTop = braceDepth === 0;
+    const { braceDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    if (!atTop || !clean || clean.startsWith('#')) continue;
+    const m = clean.match(/^(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,}]+),?/);
+    if (m) fields.push({ name: m[1].trim(), type: m[2].trim(), default: '' });
+  }
+  return fields;
+}
+
+function parseGoStructFields(body) {
+  const fields = [];
+  const cleanLines = stripCStyleCode(body, { isGo: true }).split('\n');
+  let braceDepth = 0;
+  for (const raw of cleanLines) {
+    const clean = raw.trim();
+    const atTop = braceDepth === 0;
+    const { braceDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    if (!atTop || !clean) continue;
+    const m = clean.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+([*\[\]A-Za-z0-9_./]+(?:\[[^\]]*\])?)/);
+    if (m && !/^(func|type|struct|interface|return|if|for|switch|case|var|const)$/.test(m[1])) {
+      fields.push({ name: m[1].trim(), type: m[2].trim(), default: '' });
     }
   }
   return fields;
@@ -2045,10 +1741,84 @@ const CALL_KEYWORDS = new Set([
   'ensure', 'finally', 'constructor',
 ]);
 
+const STDLIB_TYPES = new Set([
+  // C# / .NET
+  'List', 'HashSet', 'Dictionary', 'ConcurrentDictionary', 'ImmutableArray', 'ImmutableList',
+  'IReadOnlyList', 'IReadOnlyDictionary', 'IEnumerable', 'Array', 'String', 'string', 'StringBuilder',
+  'Task', 'ValueTask', 'Console', 'Math', 'JsonSerializer', 'HttpClient', 'HttpRequestMessage',
+  'HttpResponseMessage', 'ILogger', 'CancellationToken', 'CancellationTokenSource', 'TimeProvider',
+  'DateTime', 'DateTimeOffset', 'TimeSpan', 'TimeZoneInfo', 'Path', 'File', 'Directory', 'Environment',
+  'Uri', 'Regex', 'Assert', 'Results', 'StatusCodes', 'ArgumentException', 'ArgumentNullException',
+  'Enumerable', 'Convert', 'Guid', 'BitConverter', 'Encoding', 'MemoryStream', 'StreamReader', 'StreamWriter',
+  'SqliteCommand', 'SqliteConnection', 'WebApplication', 'ClientWebSocket', 'JsonDocument', 'JsonElement',
+  // JS / TS / Node / Browser
+  'Object', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'JSON', 'Date', 'RegExp', 'Number', 'Boolean',
+  'Error', 'TypeError', 'RangeError', 'Buffer', 'process', 'console', 'window', 'document', 'localStorage',
+  'sessionStorage', 'history', 'navigator', 'Intl', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
+  'React', 'fs', 'os', 'path', 'crypto', 'child_process', 'assert', 'performance', 'NextResponse', 'NextRequest',
+]);
+
+function extractSimpleTypeName(typeStr) {
+  if (!typeStr) return '';
+  const cleaned = stripGenerics(typeStr).replace(/[\[\]?*&\s]+/g, ' ').trim();
+  const last = cleaned.split(/[.\s]+/).filter(Boolean).pop() || '';
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(last) ? last : '';
+}
+
+function extractFileImports(text, ext, relPath) {
+  const imports = {};
+  if (!text) return imports;
+  if (JS_FAMILY_EXTENSIONS.has(ext)) {
+    const dir = path.posix.dirname(relPath.replace(/\\/g, '/'));
+    const resolveTarget = (spec) => {
+      if (!spec.startsWith('.')) return '';
+      return path.posix.normalize(path.posix.join(dir, spec)).replace(/\.(?:ts|tsx|js|jsx|mjs|cjs)$/, '');
+    };
+    for (const m of text.matchAll(/import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g)) {
+      const target = resolveTarget(m[2]);
+      if (!target) continue;
+      for (const part of m[1].split(',')) {
+        const seg = part.trim().replace(/^type\s+/, '');
+        if (!seg) continue;
+        const asM = seg.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
+        if (asM) imports[asM[2]] = { target, orig: asM[1] };
+        else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(seg)) imports[seg] = { target, orig: seg };
+      }
+    }
+    for (const m of text.matchAll(/import\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g)) {
+      const target = resolveTarget(m[2]);
+      if (target) imports[m[1]] = { target, orig: m[1] };
+    }
+  } else if (ext === '.py') {
+    for (const m of text.matchAll(/^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#]+)/gm)) {
+      const mod = m[1].replace(/^\.+/, '').replace(/\./g, '/');
+      if (!mod) continue;
+      for (const part of m[2].split(',')) {
+        const seg = part.trim();
+        if (!seg || seg === '*') continue;
+        const asM = seg.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+        if (asM) imports[asM[2]] = { target: mod, orig: asM[1] };
+        else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(seg)) imports[seg] = { target: mod, orig: seg };
+      }
+    }
+  }
+  return imports;
+}
+
 function extractCallsFromCode(cleanBody, selfName, ext) {
   if (!cleanBody) return [];
   const calls = new Map();
   const isRuby = ext === '.rb';
+
+  // Local variable `new Type(...)` hints for receiver type resolution (e.g. `var rows = new List<T>()`)
+  const localTypes = {};
+  if (!isRuby && ext !== '.py') {
+    for (const lm of cleanBody.matchAll(/\b(?:var|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*new\s+([A-Za-z_$][A-Za-z0-9_$.]*)/g)) {
+      const simple = extractSimpleTypeName(lm[2]);
+      if (simple) localTypes[lm[1]] = simple;
+    }
+  }
+
   const re = isRuby
     ? /(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*[?!]?)\s*\(/g
     : /(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
@@ -2057,9 +1827,21 @@ function extractCallsFromCode(cleanBody, selfName, ext) {
     const name = m[2];
     if (!name || CALL_KEYWORDS.has(name)) continue;
     if (!receiver && name === selfName) continue;
+    const receiverType = receiver ? (localTypes[receiver] || '') : '';
     const key = `${receiver}.${name}`;
-    if (!calls.has(key)) calls.set(key, { receiver, name });
+    if (!calls.has(key)) calls.set(key, receiverType ? { receiver, receiverType, name } : { receiver, name });
   }
+
+  // JSX / TSX component rendering edges (`<ComponentName ...>` / `<ComponentName />`)
+  if (ext === '.tsx' || ext === '.jsx') {
+    for (const jm of cleanBody.matchAll(/(?:^|[\s({=,?:>])<([A-Z][A-Za-z0-9_]*)(?=[\s/>])/g)) {
+      const compName = jm[1];
+      if (!compName || compName === selfName || CALL_KEYWORDS.has(compName)) continue;
+      const key = `.${compName}`;
+      if (!calls.has(key)) calls.set(key, { receiver: '', name: compName });
+    }
+  }
+
   return [...calls.values()];
 }
 
@@ -2102,6 +1884,8 @@ class QuarkFolderEngine {
     this.expectedSymbols = [];
     this.filePaths = new Map();
     this.fileFolders = new Map();
+    this.containerFieldTypes = new Map();
+    this.fileImports = new Map();
     this._currentFileRecord = null;
     this._pythonVersion = null;
   }
@@ -2201,6 +1985,8 @@ class QuarkFolderEngine {
   // reported: declared in the source but missing from the tree.
   static NAIVE_SYMBOL_SCANS = {
     '.zig': /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
+    '.rs': /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/g,
+    '.go': /^[ \t]*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(/gm,
     '.py': /^[ \t]*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm,
     '.js': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
     '.jsx': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
@@ -2231,6 +2017,12 @@ class QuarkFolderEngine {
     }
     if (ext === '.cs') {
       return stripCStyleCode(text, { isCs: true });
+    }
+    if (ext === '.rs') {
+      return stripCStyleCode(text, { isRs: true });
+    }
+    if (ext === '.go') {
+      return stripCStyleCode(text, { isGo: true });
     }
     if (ext === '.zig' || ext === '.java' || ext === '.cpp' || ext === '.cc' ||
         ext === '.cxx' || ext === '.h' || ext === '.hpp' || ext === '.cu' ||
@@ -2413,6 +2205,8 @@ class QuarkFolderEngine {
       isBinary: false,
       symbols: [],
       mirrors: [],
+      fieldTypes: {},
+      imports: {},
       expectedSymbols: null,
       perfEntries: 0,
       byOpcodeSites: {},
@@ -2436,6 +2230,11 @@ class QuarkFolderEngine {
       const lines = text.split('\n');
       const ext = path.extname(absPath);
       this.filePaths.set(fileFolder, relPath);
+      const imports = extractFileImports(text, ext, relPath);
+      if (Object.keys(imports).length > 0) {
+        this.fileImports.set(relPath, imports);
+        record.imports = imports;
+      }
       const fileQuarkPath = path.join(this.quarkDir, fileFolder);
       mkdirSync(fileQuarkPath);
       this.recordExpectedSymbols(text, ext, relPath, fileFolder);
@@ -2553,7 +2352,11 @@ class QuarkFolderEngine {
         } else if (n.kind === 'fn') {
           const dir = path.join(parentPath, `fn__${safeName(n.name)}`);
           const quarkRelPath = path.relative(this.quarkDir, dir);
-          const role = this.roleFor(n.name, scopeName, relPath);
+          const hasRouteDec = (n.decorators || []).some((d) => {
+            const dn = typeof d === 'string' ? d : (d && d.name ? d.name : '');
+            return /\.(?:get|post|put|delete|patch|route|websocket)\b|^api_view\b/i.test(dn);
+          });
+          const role = hasRouteDec ? 'web_endpoint' : this.roleFor(n.name, scopeName, relPath);
           this.registerMirror('fn', role, relPath, quarkRelPath);
           const rawCalls = extractCallsFromCode(stripPyBody(n.startLine, n.endLine), n.name, '.py');
           this.recordSymbol({
@@ -2741,7 +2544,9 @@ class QuarkFolderEngine {
     } = opts;
     const isJs = JS_FAMILY_EXTENSIONS.has(ext);
     const isCs = ext === '.cs';
-    const cleanText = stripCStyleCode(text, { isJs, isCs });
+    const isRs = ext === '.rs';
+    const isGo = ext === '.go';
+    const cleanText = stripCStyleCode(text, { isJs, isCs, isRs, isGo });
     const cleanLines = cleanText.split('\n');
 
     let cur = null;
@@ -2954,7 +2759,8 @@ class QuarkFolderEngine {
       let rawCalls = [];
 
       if (cur.kind === 'struct' || cur.kind === 'union' || cur.kind === 'enum' ||
-          cur.kind === 'class' || cur.kind === 'namespace' || cur.kind === 'interface' || cur.kind === 'record') {
+          cur.kind === 'class' || cur.kind === 'namespace' || cur.kind === 'interface' ||
+          cur.kind === 'record' || cur.kind === 'trait' || cur.kind === 'impl' || cur.kind === 'mod') {
         const bounds = this.findBodyBounds(cleanBody, false);
         const headerPart = bounds ? body.substring(0, bounds.open) : body;
         const primaryFields = isCs && (cur.kind === 'record' || cur.kind === 'class' || cur.kind === 'struct')
@@ -2967,32 +2773,48 @@ class QuarkFolderEngine {
             bodyFields = parseJavaFields(inner);
           } else if (isCs) {
             bodyFields = parseCSharpFields(inner);
+          } else if (isRs && cur.kind === 'struct') {
+            bodyFields = parseRustStructFields(inner);
+          } else if (isGo && cur.kind === 'struct') {
+            bodyFields = parseGoStructFields(inner);
           } else if (isJs) {
             bodyFields = parseJSFields(inner);
-          } else {
+          } else if (!isRs && !isGo) {
             bodyFields = parseZigStructFields(inner);
           }
         }
         const seenFieldNames = new Set();
+        const containerKey = `${relPath}::${cur.name}`;
         for (const f of [...primaryFields, ...bodyFields]) {
           if (seenFieldNames.has(f.name)) continue;
           seenFieldNames.add(f.name);
           const fDir = path.join(symQuarkPath, `field__${safeName(f.name)}`);
           mkdirSync(fDir);
-          if (f.type) mkdirSync(path.join(fDir, `type__${safeName(f.type).substring(0, 60)}`));
+          if (f.type) {
+            mkdirSync(path.join(fDir, `type__${safeName(f.type).substring(0, 60)}`));
+            const simpleType = extractSimpleTypeName(f.type);
+            if (simpleType) {
+              if (!this.containerFieldTypes.has(containerKey)) this.containerFieldTypes.set(containerKey, {});
+              this.containerFieldTypes.get(containerKey)[f.name] = simpleType;
+              if (this._currentFileRecord) {
+                if (!this._currentFileRecord.fieldTypes[cur.name]) this._currentFileRecord.fieldTypes[cur.name] = {};
+                this._currentFileRecord.fieldTypes[cur.name][f.name] = simpleType;
+              }
+            }
+          }
           if (f.default) mkdirSync(path.join(fDir, `default__${safeLiteralName(f.default, f.name).substring(0, 60)}`));
           else mkdirSync(path.join(fDir, `default__missing__uninit_hazard`));
         }
         if (bounds && bounds.close > bounds.open) {
           const inner = body.substring(bounds.open + 1, bounds.close);
-          if (inner.trim().length > 0) {
+          if (inner.trim().length > 0 && !(isGo && cur.kind === 'struct')) {
             const newlinesBeforeOpen = body.slice(0, bounds.open + 1).split('\n').length - 1;
             const childLineOffset = lineOffset + symStart + newlinesBeforeOpen;
             const innerLines = inner.split('\n');
             this.processCStyle(inner, innerLines, ext, symQuarkPath, relPath, {
               lineOffset: childLineOffset,
-              inContainer: cur.kind !== 'namespace',
-              containerName: cur.kind === 'namespace' ? '' : cur.name,
+              inContainer: cur.kind !== 'namespace' && cur.kind !== 'mod',
+              containerName: (cur.kind === 'namespace' || cur.kind === 'mod') ? '' : (cur.containerTarget || cur.name),
               onlyNamedFunctions: false,
             });
           }
@@ -3049,7 +2871,7 @@ class QuarkFolderEngine {
         startLine: startLineNum,
         endLine: endLineNum,
         kind: cur.kind,
-        container: containerName,
+        container: cur.containerOverride || containerName,
         name: cur.name,
         role: cur.role,
         quarkRelPath,
@@ -3078,8 +2900,18 @@ class QuarkFolderEngine {
           continue;
         }
       }
+      if (isRs && !cur && topBraceDepth === 0 && topParenDepth === 0) {
+        const cleanTrim = cleanLine.trim();
+        if (cleanTrim.startsWith('#[') && cleanTrim.endsWith(']')) {
+          const annM = line.match(/^\s*#\[([A-Za-z_][A-Za-z0-9_:]*)(?:\((.*)\))?\]/);
+          if (annM) {
+            pendingAnnotations.push({ name: annM[1], args: annM[2] || '' });
+          }
+          continue;
+        }
+      }
       if (!cur) {
-        if ((isJs || isCs) && !onlyNamedFunctions && (topBraceDepth > 0 || topParenDepth > 0)) {
+        if ((isJs || isCs || isRs || isGo) && !onlyNamedFunctions && (topBraceDepth > 0 || topParenDepth > 0)) {
           const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, topParenDepth);
           topParenDepth = endParenDepth;
           topBraceDepth = Math.max(0, topBraceDepth + openers - closers);
@@ -3090,6 +2922,8 @@ class QuarkFolderEngine {
         let isTypeAlias = false;
         let bodyKind = null;
         let bodyParenBase = 0;
+        let containerOverride = '';
+        let containerTarget = '';
         if (ext === '.zig') {
           if ((m = cleanLine.match(/^\s*(?:pub\s+)?(?:export\s+|extern\s+(?:"[^"]*"\s+)?|noinline\s+|inline\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(/))) {
             name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
@@ -3143,6 +2977,8 @@ class QuarkFolderEngine {
             name = m[1]; kind = 'namespace'; role = 'namespace';
           } else if ((m = cleanLine.match(/^\s*(?:(?:public|private|internal|protected|static|sealed|abstract|partial|readonly|ref|file|new)\s+)*(?:(record)(?:\s+(?:class|struct))?|(class|interface|struct|enum))\s+([A-Za-z_][A-Za-z0-9_]*)/))) {
             name = m[3]; kind = m[1] || m[2]; role = 'type';
+          } else if ((m = cleanLine.match(/^\s*(?:(?:public|private|internal|protected|new|unsafe)\s+)*delegate\s+.+?\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/))) {
+            name = m[1]; kind = 'type_alias'; role = 'type'; isTypeAlias = true;
           } else {
             const csMethod = matchCSharpMethod(i, cleanLine);
             if (csMethod) {
@@ -3151,6 +2987,40 @@ class QuarkFolderEngine {
               role = csMethod.role;
               bodyKind = csMethod.bodyKind;
             }
+          }
+        } else if (isRs) {
+          const trimmed = cleanLine.trim();
+          const noGen = stripGenerics(trimmed);
+          if (trimmed.length === 0 || /^(?:pub(?:\([^)]*\))?\s+)?use\b/.test(trimmed) || /^extern\s+crate\b/.test(trimmed)) {
+          } else if ((m = noGen.match(/^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/))) {
+            name = m[1]; kind = 'mod'; role = 'namespace';
+          } else if ((m = noGen.match(/^(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)/))) {
+            name = m[2]; kind = m[1]; role = 'type';
+            if (trimmed.endsWith(';')) isTypeAlias = true;
+          } else if ((m = noGen.match(/^(?:unsafe\s+)?impl\s+(?:([A-Za-z_][A-Za-z0-9_:]*)\s+for\s+)?([A-Za-z_][A-Za-z0-9_:]*)/))) {
+            const targetType = m[2].split('::').pop();
+            name = m[1] ? `${m[1].split('::').pop()}__for__${targetType}` : targetType;
+            kind = 'impl'; role = 'type'; containerTarget = targetType;
+          } else if ((m = noGen.match(/^(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/))) {
+            name = m[1]; kind = 'type_alias'; role = 'type'; isTypeAlias = true;
+          } else if ((m = noGen.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe)\s+)*(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/))) {
+            name = m[1]; kind = 'fn';
+            const hasRouteAttr = pendingAnnotations.some((a) => /^(?:get|post|put|delete|patch|route|actix_web::|rocket::)/i.test(a.name));
+            role = hasRouteAttr ? 'web_endpoint' : this.roleFor(name, containerName, relPath);
+            if (trimmed.endsWith(';')) bodyKind = 'decl';
+          }
+        } else if (isGo) {
+          const trimmed = cleanLine.trim();
+          if (trimmed.length === 0 || trimmed.startsWith('package ') || trimmed.startsWith('import ')) {
+          } else if ((m = trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s+(struct|interface)\b/))) {
+            name = m[1]; kind = m[2]; role = 'type';
+          } else if ((m = trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\s)/))) {
+            name = m[1]; kind = 'type_alias'; role = 'type'; isTypeAlias = true;
+          } else if ((m = trimmed.match(/^func\s+\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(/))) {
+            containerOverride = m[1];
+            name = m[2]; kind = 'fn'; role = this.roleFor(name, containerOverride, relPath);
+          } else if ((m = trimmed.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(/))) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
           }
         } else if (isJs) {
           const trimmed = cleanLine.trim();
@@ -3186,7 +3056,7 @@ class QuarkFolderEngine {
           }
         }
         if (name) {
-          cur = { name, kind, role, isArrow, isTypeAlias, bodyKind, bodyParenBase };
+          cur = { name, kind, role, isArrow, isTypeAlias, bodyKind, bodyParenBase, containerOverride, containerTarget };
           cur.annotations = pendingAnnotations;
           pendingAnnotations = [];
           symStart = i;
@@ -3198,10 +3068,10 @@ class QuarkFolderEngine {
           if (cur.kind === 'var' && cleanLine.includes(';')) finishSymbol(i + 1);
           else if (cur.isTypeAlias && depth <= 0 && curParenDepth === 0 && (trimEnd.endsWith(';') || (!openedOnce && trimEnd && !/[=|&,<]$/.test(trimEnd)))) finishSymbol(i + 1);
           else if (cur.isArrow && !openedOnce && cleanLine.includes(';')) finishSymbol(i + 1);
-          else if (isCs && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
+          else if ((isCs || isRs) && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
           else if (isCs && cur.kind === 'record' && !openedOnce && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
           else if (openedOnce && depth <= 0) finishSymbol(i + 1);
-        } else if ((isJs || isCs) && !onlyNamedFunctions) {
+        } else if ((isJs || isCs || isRs || isGo) && !onlyNamedFunctions) {
           const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, topParenDepth);
           topParenDepth = endParenDepth;
           topBraceDepth = Math.max(0, topBraceDepth + openers - closers);
@@ -3215,7 +3085,7 @@ class QuarkFolderEngine {
         if (cur.kind === 'var' && cleanLine.includes(';')) finishSymbol(i + 1);
         else if (cur.isTypeAlias && depth <= 0 && curParenDepth === 0 && (trimEnd.endsWith(';') || (!openedOnce && trimEnd && !/[=|&,<]$/.test(trimEnd)))) finishSymbol(i + 1);
         else if (cur.isArrow && !openedOnce && cleanLine.includes(';')) finishSymbol(i + 1);
-        else if (isCs && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
+        else if ((isCs || isRs) && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
         else if (isCs && cur.kind === 'record' && !openedOnce && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
         else if (openedOnce && depth <= 0) finishSymbol(i + 1);
       }
@@ -3799,11 +3669,13 @@ class QuarkFolderEngine {
     }
   }
 
-  buildCallGraph() {
-    if (fs.existsSync(this.axonDir)) {
-      fs.rmSync(this.axonDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  buildCallGraph({ emitSymlinks = true } = {}) {
+    if (emitSymlinks) {
+      if (fs.existsSync(this.axonDir)) {
+        fs.rmSync(this.axonDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      }
+      mkdirSync(this.axonDir);
     }
-    mkdirSync(this.axonDir);
 
     const callables = this.symbols.filter((s) => CALLABLE_KINDS.has(s.kind));
     const byName = new Map();
@@ -3827,10 +3699,19 @@ class QuarkFolderEngine {
 
     for (const caller of callables) {
       if (!caller.rawCalls || caller.rawCalls.length === 0) continue;
+      const callerFieldTypes = caller.container
+        ? (this.containerFieldTypes.get(`${caller.file}::${caller.container}`) || {})
+        : {};
+      const callerImports = this.fileImports.get(caller.file) || {};
+
       for (const call of caller.rawCalls) {
-        let candidates = byName.get(call.name);
+        let lookupName = call.name;
+        const imported = !call.receiver ? callerImports[call.name] : null;
+        if (imported && imported.orig) lookupName = imported.orig;
+
+        let candidates = byName.get(lookupName);
         if (!candidates && caller.file.endsWith('.rb')) {
-          candidates = byName.get(rubyMethodFolderName(call.name));
+          candidates = byName.get(rubyMethodFolderName(lookupName));
         }
         if (!candidates || candidates.length === 0) continue;
 
@@ -3841,8 +3722,30 @@ class QuarkFolderEngine {
           const sameClass = filtered.filter((c) => c.container === caller.container);
           if (sameClass.length > 0) filtered = sameClass;
         } else if (call.receiver) {
-          const byContainer = filtered.filter((c) => c.container === call.receiver);
-          if (byContainer.length > 0) filtered = byContainer;
+          const declaredType = call.receiverType || callerFieldTypes[call.receiver] || '';
+          const resolvedType = declaredType || call.receiver;
+          if (STDLIB_TYPES.has(resolvedType)) continue;
+          const byContainer = filtered.filter((c) => c.container === resolvedType);
+          if (byContainer.length > 0) {
+            filtered = byContainer;
+          } else if (declaredType && !/^I[A-Z]/.test(declaredType)) {
+            // Known concrete external/non-indexed receiver type; avoid false cross-class matches.
+            continue;
+          }
+        } else {
+          // Bare call: prefer explicit file import target, else same-container method
+          if (imported && imported.target) {
+            const normTarget = imported.target.toLowerCase();
+            const byImport = filtered.filter((c) => {
+              const normFile = c.file.replace(/\\/g, '/').replace(/\.(?:ts|tsx|js|jsx|mjs|cjs|py)$/, '').toLowerCase();
+              return normFile === normTarget || normFile.endsWith(`/${normTarget}`) || normFile === `${normTarget}/index`;
+            });
+            if (byImport.length > 0) filtered = byImport;
+          }
+          if (filtered.length > 1 && caller.container) {
+            const sameClass = filtered.filter((c) => c.container === caller.container);
+            if (sameClass.length > 0) filtered = sameClass;
+          }
         }
 
         if (filtered.length > 1) {
@@ -3866,7 +3769,12 @@ class QuarkFolderEngine {
       sym.calledByCount = 0;
     }
 
-    if (edges.length > 0) {
+    for (const { caller, callee } of edges) {
+      caller.callsCount++;
+      callee.calledByCount++;
+    }
+
+    if (edges.length > 0 && emitSymlinks) {
       const axonCallsRoot = path.join(this.axonDir, 'calls');
       const axonCalledByRoot = path.join(this.axonDir, 'called_by');
       mkdirSync(axonCallsRoot);
@@ -3887,8 +3795,6 @@ class QuarkFolderEngine {
       const labelFor = (sym) => (sym.container ? `${sym.container}.${sym.name}` : sym.name);
 
       for (const { caller, callee, ambiguous } of edges) {
-        caller.callsCount++;
-        callee.calledByCount++;
 
         const callerAbs = path.join(this.quarkDir, caller.quarkRelPath);
         const calleeAbs = path.join(this.quarkDir, callee.quarkRelPath);
@@ -3957,16 +3863,24 @@ class QuarkFolderEngine {
     };
   }
 
-  computeConfigHash() {
+  computeEngineHash() {
+    if (this._engineHash) return this._engineHash;
     let engineHash = QUARKIFY_VERSION;
     try {
-      engineHash = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');
+      engineHash = computeRepoEngineHash(path.dirname(fileURLToPath(import.meta.url)));
     } catch {}
+    this._engineHash = engineHash;
+    return engineHash;
+  }
+
+  computeConfigHash({ indexOnly = false } = {}) {
+    const engineHash = this.computeEngineHash();
     const payload = {
       manifestVersion: 1,
       quarkifyVersion: QUARKIFY_VERSION,
       engineHash,
       depth: this.depth,
+      indexOnly: Boolean(indexOnly),
       roleRules: CONFIG.roleRules || null,
       guessRole: typeof CONFIG.guessRole === 'function' ? CONFIG.guessRole.toString() : null,
       perfData: CONFIG.perfData || {},
@@ -3974,9 +3888,22 @@ class QuarkFolderEngine {
     return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
 
-  runWithIncremental(resolvedFiles, srcRoot, { forceFull = false } = {}) {
+  hasCoreOutputs({ indexOnly = false } = {}) {
+    const required = [
+      path.join(this.outputDir, 'symbols.tsv'),
+      path.join(this.outputDir, 'graph.json'),
+      path.join(this.outputDir, 'ai_context_guide.txt'),
+    ];
+    if (!indexOnly) {
+      required.push(path.join(this.outputDir, 'index.html'), this.mirrorDir, this.axonDir);
+    }
+    return required.every((p) => fs.existsSync(p));
+  }
+
+  runWithIncremental(resolvedFiles, srcRoot, { forceFull = false, indexOnly = false } = {}) {
     this.planFileFolders(resolvedFiles);
-    const configHash = this.computeConfigHash();
+    const engineHash = this.computeEngineHash();
+    const configHash = this.computeConfigHash({ indexOnly });
 
     let oldManifest = null;
     if (!forceFull && fs.existsSync(this.manifestPath) && fs.existsSync(this.quarkDir)) {
@@ -3989,6 +3916,94 @@ class QuarkFolderEngine {
     }
 
     const incremental = Boolean(oldManifest);
+    const inspected = [];
+    let allCached = incremental;
+    let mtimeUpdated = false;
+
+    for (const rel of resolvedFiles) {
+      const abs = validateSourceFilePath(srcRoot, rel);
+      if (!fs.existsSync(abs)) {
+        inspected.push({ rel, abs, missing: true });
+        continue;
+      }
+      const st = fs.statSync(abs);
+      const oldEntry = incremental ? oldManifest.files[rel] : null;
+      const expectedFolder = (oldEntry && oldEntry.mtimeMs === st.mtimeMs && oldEntry.size === st.size)
+        ? oldEntry.fileFolder
+        : (isElfFile(abs)
+          ? this.fileFolderName(rel).replace(/^file__/, 'binary__')
+          : this.fileFolderName(rel));
+
+      if (
+        oldEntry &&
+        oldEntry.fileFolder === expectedFolder &&
+        fs.existsSync(path.join(this.quarkDir, oldEntry.fileFolder))
+      ) {
+        if (oldEntry.mtimeMs === st.mtimeMs && oldEntry.size === st.size) {
+          inspected.push({ rel, abs, cached: true, oldEntry, mtimeMs: st.mtimeMs, size: st.size, sha256: oldEntry.sha256 });
+          continue;
+        }
+        const rawBytes = fs.readFileSync(abs);
+        const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+        if (oldEntry.sha256 === sha256) {
+          mtimeUpdated = true;
+          inspected.push({ rel, abs, cached: true, oldEntry, mtimeMs: st.mtimeMs, size: st.size, sha256 });
+          continue;
+        }
+        allCached = false;
+        inspected.push({ rel, abs, cached: false, expectedFolder, mtimeMs: st.mtimeMs, size: st.size, sha256 });
+      } else {
+        const rawBytes = fs.readFileSync(abs);
+        const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+        allCached = false;
+        inspected.push({ rel, abs, cached: false, expectedFolder, mtimeMs: st.mtimeMs, size: st.size, sha256 });
+      }
+    }
+
+    const presentRels = new Set(inspected.filter((item) => !item.missing).map((item) => item.rel));
+    const hasRemoved = incremental && Object.keys(oldManifest.files).some((oldRel) => !presentRels.has(oldRel));
+
+    // Zero-change fast path: skip deleting/recreating symlinks, mirrors, TSV, HTML, and guide.
+    if (incremental && allCached && !hasRemoved && this.hasCoreOutputs({ indexOnly })) {
+      const newFiles = {};
+      for (const item of inspected) {
+        if (item.missing) continue;
+        const entry = { ...item.oldEntry, mtimeMs: item.mtimeMs, size: item.size };
+        if (!entry.isBinary) this.filePaths.set(entry.fileFolder, item.rel);
+        for (const sym of entry.symbols || []) {
+          this.symbols.push({ ...sym, callsCount: 0, calledByCount: 0 });
+        }
+        if (entry.expectedSymbols) {
+          this.expectedSymbols.push({
+            relPath: entry.expectedSymbols.relPath,
+            fileFolderName: entry.expectedSymbols.fileFolderName,
+            names: new Set(entry.expectedSymbols.names || []),
+            ext: entry.expectedSymbols.ext,
+          });
+        }
+        this.perfEntries += entry.perfEntries || 0;
+        for (const [op, sites] of Object.entries(entry.byOpcodeSites || {})) {
+          if (!this.byOpcodeSites[op]) this.byOpcodeSites[op] = [];
+          this.byOpcodeSites[op].push(...sites);
+        }
+        newFiles[item.rel] = entry;
+      }
+      try {
+        const graphData = JSON.parse(fs.readFileSync(path.join(this.outputDir, 'graph.json'), 'utf8'));
+        if (graphData && Array.isArray(graphData.edges)) {
+          this.callEdges = graphData.edges;
+        }
+      } catch {}
+      if (mtimeUpdated || oldManifest.engineHash !== engineHash) {
+        fs.writeFileSync(
+          this.manifestPath,
+          JSON.stringify({ manifestVersion: 1, engineHash, configHash, files: newFiles }, null, 2),
+          'utf-8',
+        );
+      }
+      return { incremental: true, unchanged: true, cachedCount: presentRels.size, rebuiltCount: 0, removedCount: 0 };
+    }
+
     if (!incremental) {
       this.init();
     } else {
@@ -4003,28 +4018,22 @@ class QuarkFolderEngine {
     let rebuiltCount = 0;
     let removedCount = 0;
 
-    for (const rel of resolvedFiles) {
-      const abs = validateSourceFilePath(srcRoot, rel);
-      if (!fs.existsSync(abs)) {
-        console.log(`[-] 건너뜀: ${rel}`);
+    for (const item of inspected) {
+      if (item.missing) {
+        console.log(`[-] 건너뜀: ${item.rel}`);
         continue;
       }
-      const rawBytes = fs.readFileSync(abs);
-      const sha256 = createHash('sha256').update(rawBytes).digest('hex');
-      const expectedFolder = isElfFile(abs)
-        ? this.fileFolderName(rel).replace(/^file__/, 'binary__')
-        : this.fileFolderName(rel);
-      const oldEntry = incremental ? oldManifest.files[rel] : null;
-
-      if (
-        oldEntry &&
-        oldEntry.sha256 === sha256 &&
-        oldEntry.fileFolder === expectedFolder &&
-        fs.existsSync(path.join(this.quarkDir, oldEntry.fileFolder))
-      ) {
+      if (item.cached) {
+        const oldEntry = item.oldEntry;
         activeFolders.add(oldEntry.fileFolder);
         if (!oldEntry.isBinary) {
-          this.filePaths.set(oldEntry.fileFolder, rel);
+          this.filePaths.set(oldEntry.fileFolder, item.rel);
+        }
+        if (oldEntry.imports && Object.keys(oldEntry.imports).length > 0) {
+          this.fileImports.set(item.rel, oldEntry.imports);
+        }
+        for (const [cName, fMap] of Object.entries(oldEntry.fieldTypes || {})) {
+          this.containerFieldTypes.set(`${item.rel}::${cName}`, fMap);
         }
         for (const sym of oldEntry.symbols || []) {
           const symDir = path.join(this.quarkDir, sym.quarkRelPath);
@@ -4050,17 +4059,17 @@ class QuarkFolderEngine {
           if (!this.byOpcodeSites[op]) this.byOpcodeSites[op] = [];
           this.byOpcodeSites[op].push(...sites);
         }
-        newFiles[rel] = oldEntry;
+        newFiles[item.rel] = { ...oldEntry, mtimeMs: item.mtimeMs, size: item.size };
         cachedCount++;
       } else {
-        const targetFolderPath = path.join(this.quarkDir, expectedFolder);
+        const targetFolderPath = path.join(this.quarkDir, item.expectedFolder);
         if (incremental && fs.existsSync(targetFolderPath)) {
           fs.rmSync(targetFolderPath, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
         }
-        console.log(`[+] 분해 중: ${rel}`);
-        const record = this.processFile(abs, rel);
+        console.log(`[+] 분해 중: ${item.rel}`);
+        const record = this.processFile(item.abs, item.rel);
         activeFolders.add(record.fileFolder);
-        newFiles[rel] = { sha256, ...record };
+        newFiles[item.rel] = { sha256: item.sha256, mtimeMs: item.mtimeMs, size: item.size, ...record };
         rebuiltCount++;
       }
     }
@@ -4079,11 +4088,11 @@ class QuarkFolderEngine {
 
     fs.writeFileSync(
       this.manifestPath,
-      JSON.stringify({ manifestVersion: 1, configHash, files: newFiles }, null, 2),
+      JSON.stringify({ manifestVersion: 1, engineHash, configHash, files: newFiles }, null, 2),
       'utf-8',
     );
 
-    return { incremental, cachedCount, rebuiltCount, removedCount };
+    return { incremental, unchanged: false, cachedCount, rebuiltCount, removedCount };
   }
 
   writeSymbolsTsv() {
@@ -4115,6 +4124,16 @@ class QuarkFolderEngine {
     const outPath = path.join(this.outputDir, 'symbols.tsv');
     fs.writeFileSync(outPath, `${rows.join('\n')}\n`, 'utf-8');
     console.log(`[+] 심볼 색인(symbols.tsv) 작성 완료: ${outPath}`);
+  }
+
+  writeGraphJson() {
+    const edges = this.callEdges.map(({ caller, callee, ambiguous }) => ({
+      from: path.posix.join('quark', caller.quarkRelPath.split(path.sep).join('/')),
+      to: path.posix.join('quark', callee.quarkRelPath.split(path.sep).join('/')),
+      ambiguous: Boolean(ambiguous),
+    }));
+    const outPath = path.join(this.outputDir, 'graph.json');
+    fs.writeFileSync(outPath, JSON.stringify({ version: 1, edges }), 'utf-8');
   }
 
   collectTopologyGraphData() {
@@ -4175,6 +4194,9 @@ class QuarkFolderEngine {
         else if (entry.name.startsWith('interface__')) { type = 'interface'; label = entry.name.replace('interface__', ''); }
         else if (entry.name.startsWith('struct__')) { type = 'struct'; label = entry.name.replace('struct__', ''); }
         else if (entry.name.startsWith('record__')) { type = 'record'; label = entry.name.replace('record__', ''); }
+        else if (entry.name.startsWith('trait__')) { type = 'trait'; label = entry.name.replace('trait__', ''); }
+        else if (entry.name.startsWith('impl__')) { type = 'impl'; label = entry.name.replace('impl__', ''); }
+        else if (entry.name.startsWith('mod__')) { type = 'mod'; label = entry.name.replace('mod__', ''); }
         else if (entry.name.startsWith('enum__')) { type = 'enum'; label = entry.name.replace('enum__', ''); }
         else if (entry.name.startsWith('namespace__')) { type = 'namespace'; label = entry.name.replace('namespace__', ''); }
         else if (entry.name.startsWith('module__')) { type = 'module'; label = entry.name.replace('module__', ''); }
@@ -4252,10 +4274,11 @@ class QuarkFolderEngine {
           <input id="search" type="search" placeholder="File, class, function…" autocomplete="off">
           <label class="muted" for="type-filter">Node type</label>
           <select id="type-filter"><option value="">All types</option></select>
+          <label class="muted" style="display:flex;align-items:center;gap:.45rem;cursor:pointer"><input id="hide-tests" type="checkbox" style="width:auto"> Hide test files</label>
         </div>
         <div class="legend" id="legend"></div>
         <div class="help"><strong>How to read</strong>중앙에서 바깥쪽으로 Project → Directory → File → Class/Function → Statement 순서입니다.<br>선은 부모–자식 포함 관계입니다.<br>클릭: 정보 · 더블클릭: 상세 탐색<br>휠: 확대/축소 · 드래그: 이동</div>
-        <div class="details"><span class="muted">Selected node</span><strong id="node-name">None</strong><span class="muted" id="node-type">Click a node to inspect it.</span></div>
+        <div class="details"><span class="muted">Selected node</span><strong id="node-name">None</strong><span class="muted" id="node-type">Click a node to inspect it.</span><button id="copy-cmd" type="button" style="display:none;margin-top:.5rem;width:100%;font-size:.75rem">Copy quarkify read</button></div>
     </aside>
     <section class="workspace">
       <div class="toolbar"><button id="overview" class="active" type="button">Overview</button><button id="explore" type="button">Explore</button><button id="back" type="button" disabled>← Back</button><button id="zoom-out" type="button" aria-label="Zoom out">−</button><button id="zoom-reset" type="button">100%</button><button id="zoom-in" type="button" aria-label="Zoom in">+</button><span id="breadcrumb">Full topology</span><span id="status" aria-live="polite"></span></div>
@@ -4265,7 +4288,7 @@ class QuarkFolderEngine {
 
     <script>
         const data = ${serializedGraphData};
-        const colors = { project:'#f8fafc', directory:'#22d3ee', file:'#38bdf8', class:'#a855f7', interface:'#c084fc', struct:'#818cf8', function:'#f43f5e', field:'#10b981', var:'#34d399', annotation:'#fbbf24', control_stmt:'#64748b', api_call:'#f472b6', condition:'#06b6d4', catch:'#f97316', generic_stmt:'#94a3b8' };
+        const colors = { project:'#f8fafc', directory:'#22d3ee', file:'#38bdf8', class:'#a855f7', interface:'#c084fc', struct:'#818cf8', record:'#818cf8', trait:'#c084fc', impl:'#6366f1', mod:'#22d3ee', function:'#f43f5e', field:'#10b981', var:'#34d399', annotation:'#fbbf24', control_stmt:'#64748b', api_call:'#f472b6', condition:'#06b6d4', catch:'#f97316', generic_stmt:'#94a3b8' };
         const children = Array.from({ length: data.nodes.length }, () => []);
         const roots = [];
         data.nodes.forEach((node, index) => node.parent < 0 ? roots.push(index) : children[node.parent].push(index));
@@ -4273,6 +4296,9 @@ class QuarkFolderEngine {
         const context = canvas.getContext('2d');
         const search = document.getElementById('search');
         const typeFilter = document.getElementById('type-filter');
+        const hideTests = document.getElementById('hide-tests');
+        const copyCmdBtn = document.getElementById('copy-cmd');
+        const isTestNode = (node) => /(?:^|[/_])(?:tests?|__tests__|specs?)(?:[/_]|$)|\.(?:test|spec)\.|Tests?\.cs|_test\.(?:go|rs)/i.test(node.id + ' ' + node.label);
         const back = document.getElementById('back');
         const overviewButton = document.getElementById('overview');
         const exploreButton = document.getElementById('explore');
@@ -4299,6 +4325,7 @@ class QuarkFolderEngine {
           visibleTotal = 0;
           for (let position = 0; position < source.length; position++) {
             const index = global ? position : source[position], node = data.nodes[index];
+            if (hideTests.checked && isTestNode(node)) continue;
             if ((!query || node.label.toLowerCase().includes(query)) && (!type || node.type === type)) {
               visibleTotal++;
               if (visible.length < MAX_VISIBLE) visible.push(index);
@@ -4398,7 +4425,19 @@ class QuarkFolderEngine {
           if (node.calledByCount) parts.push('called_by '+node.calledByCount);
           parts.push(node.id.replace('quark::',''));
           document.getElementById('node-type').textContent=parts.join(' · ');
+          if (node.type === 'function' || node.type === 'class' || node.type === 'record' || node.type === 'struct' || node.type === 'trait' || node.type === 'interface') {
+            copyCmdBtn.style.display = 'block';
+            copyCmdBtn.dataset.cmd = 'quarkify read ' + node.label;
+            copyCmdBtn.textContent = 'Copy: quarkify read ' + node.label;
+          } else {
+            copyCmdBtn.style.display = 'none';
+          }
         }
+        hideTests.addEventListener('change', () => { mode = 'explore'; render(); });
+        copyCmdBtn.addEventListener('click', () => {
+          const cmd = copyCmdBtn.dataset.cmd || '';
+          if (navigator.clipboard && cmd) navigator.clipboard.writeText(cmd).then(() => { copyCmdBtn.textContent = 'Copied!'; });
+        });
 
         function choose(index) {
           showDetails(index); const node=data.nodes[index];
@@ -4750,20 +4789,33 @@ async function main() {
   }
 
   const engine = new QuarkFolderEngine(CONFIG.outDir, { depth: EFFECTIVE_DEPTH });
-  const incStats = engine.runWithIncremental(resolvedFiles, srcRoot, { forceFull: cli.full });
-  if (incStats.incremental) {
-    console.log(`\n⚡ 증분 갱신: ${incStats.rebuiltCount}개 재빌드 / ${incStats.cachedCount}개 캐시 / ${incStats.removedCount}개 삭제`);
+  const incStats = engine.runWithIncremental(resolvedFiles, srcRoot, { forceFull: cli.full, indexOnly: cli.indexOnly });
+  if (incStats.unchanged) {
+    console.log(`\n⚡ 증분 갱신: 0개 재빌드 / ${incStats.cachedCount}개 캐시 / 0개 삭제 (변경 없음 — 미러/그래프/뷰어 유지)`);
+  } else {
+    if (incStats.incremental) {
+      console.log(`\n⚡ 증분 갱신: ${incStats.rebuiltCount}개 재빌드 / ${incStats.cachedCount}개 캐시 / ${incStats.removedCount}개 삭제`);
+    }
+
+    if (cli.indexOnly) {
+      console.log('\n⚡ --index-only 모드: 미러/심볼릭 링크/HTML 생략, 경량 색인만 생성...');
+      engine.buildCallGraph({ emitSymlinks: false });
+      engine.writeSymbolsTsv();
+      engine.writeGraphJson();
+      engine.writeAiContextGuide();
+    } else {
+      console.log('\n🪞 미러 구성 (심볼릭 링크)...');
+      engine.buildMirrors();
+      console.log('🔗 호출 그래프(calls/called_by) + _axon 색인...');
+      engine.buildCallGraph({ emitSymlinks: true });
+
+      // 심볼 색인, 호출 그래프 JSON, 시각화 뷰어 및 AI 가이드 자동 생성
+      engine.writeSymbolsTsv();
+      engine.writeGraphJson();
+      engine.writeHtmlViewer();
+      engine.writeAiContextGuide();
+    }
   }
-
-  console.log('\n🪞 미러 구성 (심볼릭 링크)...');
-  engine.buildMirrors();
-  console.log('🔗 호출 그래프(calls/called_by) + _axon 색인...');
-  engine.buildCallGraph();
-
-  // 심볼 색인, 시각화 뷰어 및 AI 가이드 자동 생성
-  engine.writeSymbolsTsv();
-  engine.writeHtmlViewer();
-  engine.writeAiContextGuide();
 
   const s = engine.getStats();
   console.log('\n=============================================');
