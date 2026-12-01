@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,14 +42,19 @@ test('source discovery ignores dependencies and generated output', async () => {
     await mkdir(path.join(root, 'src'), { recursive: true });
     await mkdir(path.join(root, 'node_modules', 'dependency'), { recursive: true });
     await mkdir(path.join(root, '.quarkify', 'output'), { recursive: true });
+    await mkdir(path.join(root, 'bin', 'Debug'), { recursive: true });
+    await mkdir(path.join(root, 'obj', 'Release'), { recursive: true });
     await writeFile(path.join(root, 'src', 'app.js'), 'export const app = true;\n');
+    await writeFile(path.join(root, 'src', 'Program.cs'), 'public class Program {}\n');
     await writeFile(path.join(root, 'README.md'), '# ignored\n');
     await writeFile(path.join(root, 'node_modules', 'dependency', 'index.js'), 'ignored();\n');
     await writeFile(path.join(root, '.quarkify', 'output', 'old.ts'), 'ignored();\n');
+    await writeFile(path.join(root, 'bin', 'Debug', 'Generated.cs'), 'class Ignored {}\n');
+    await writeFile(path.join(root, 'obj', 'Release', 'AssemblyInfo.cs'), 'class Ignored {}\n');
 
     const files = await discoverSourceFiles(root);
 
-    assert.deepEqual(files, ['src/app.js']);
+    assert.deepEqual(files, ['src/app.js', 'src/Program.cs']);
   });
 });
 
@@ -68,11 +73,18 @@ test('plugin analyzes a repository without a user configuration file', async () 
     const resultLine = result.stdout.split(/\r?\n/).find((line) => line.startsWith('QUARKIFY_RESULT '));
     assert.ok(resultLine, result.stdout);
     const analysis = JSON.parse(resultLine.slice('QUARKIFY_RESULT '.length));
+    const realProjectRoot = await realpath(projectRoot);
     assert.equal(analysis.sourceFiles, 1);
     assert.deepEqual(analysis.extensions, { '.js': 1 });
-    assert.equal(analysis.outputDir, path.join(await realpath(projectRoot), '.quarkify', 'output'));
+    assert.equal(analysis.outputDir, path.join(realProjectRoot, '.quarkify', 'output'));
+    assert.equal(analysis.config, path.join(realProjectRoot, '.quarkify', 'config.json'));
+    assert.equal(readFileSync(analysis.config, 'utf8').includes('"srcDir"'), true);
     assert.equal(readFileSync(path.join(projectRoot, '.quarkify', '.gitignore'), 'utf8'), '*\n');
     assert.equal(readFileSync(analysis.guide, 'utf8').length > 0, true);
     assert.equal(readFileSync(analysis.viewer, 'utf8').length > 0, true);
+    const rootEntries = (await readdir(projectRoot)).sort();
+    assert.deepEqual(rootEntries, ['.quarkify', 'src']);
+    const quarkifyEntries = (await readdir(path.join(projectRoot, '.quarkify'))).sort();
+    assert.deepEqual(quarkifyEntries, ['.gitignore', 'config.json', 'output']);
   });
 });

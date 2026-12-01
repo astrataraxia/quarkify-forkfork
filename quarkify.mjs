@@ -34,17 +34,29 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { pathToFileURL } from 'url';
-import { execSync } from 'child_process';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 
 // ─── CLI / 컨피그 로드 (Load CLI / Config) ───
 const cli = parseCliArgs(process.argv.slice(2));
-const configPath = cli.configPath;
 const STRICT_COVERAGE = cli.strictCoverage;
+
+if (cli.hookAction) {
+  try {
+    manageGitHooks(cli.hookAction, cli.hookRepo);
+    process.exit(0);
+  } catch (err) {
+    console.error(`❌ 에러: Git hook ${cli.hookAction === 'install' ? '설치' : '제거'} 실패:`, err.message);
+    process.exit(1);
+  }
+}
+
+const configPath = cli.configPath;
 if (!configPath) {
   console.error('❌ 에러: 설정 파일 경로가 제공되지 않았습니다.');
-  console.error('사용법: node quarkify.mjs [--allow-executable-config] [--strict-coverage] <configs/config_name.json|mjs>');
+  console.error('사용법: node quarkify.mjs [--depth symbol|stmt] [--full] [--allow-executable-config] [--strict-coverage] <configs/config_name.json|mjs>');
+  console.error('        node quarkify.mjs --install-hooks [repo-root] | --uninstall-hooks [repo-root]');
   process.exit(1);
 }
 if (!fs.existsSync(configPath)) {
@@ -65,16 +77,40 @@ try {
   process.exit(1);
 }
 
+const EFFECTIVE_DEPTH = cli.depthExplicit ? cli.depth : (CONFIG.depth || 'symbol');
+
 // ─── 유틸 (Utils) ───
 function parseCliArgs(args) {
   let allowExecutableConfig = false;
   let strictCoverage = false;
+  let full = false;
+  let depth = 'symbol';
+  let depthExplicit = false;
+  let hookAction = null;
+  let hookRepo = null;
   const positional = [];
-  for (const arg of args) {
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (arg === '--allow-executable-config') {
       allowExecutableConfig = true;
     } else if (arg === '--strict-coverage') {
       strictCoverage = true;
+    } else if (arg === '--full') {
+      full = true;
+    } else if (arg === '--depth' || arg.startsWith('--depth=')) {
+      const val = arg === '--depth' ? args[++i] : arg.slice('--depth='.length);
+      if (val !== 'symbol' && val !== 'stmt') {
+        console.error(`❌ 에러: --depth 값은 'symbol' 또는 'stmt' 여야 합니다 (받은 값: ${val ?? '없음'}).`);
+        process.exit(1);
+      }
+      depth = val;
+      depthExplicit = true;
+    } else if (arg === '--install-hooks' || arg === '--uninstall-hooks') {
+      hookAction = arg === '--install-hooks' ? 'install' : 'uninstall';
+      if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+        hookRepo = args[++i];
+      }
     } else if (arg.startsWith('-')) {
       console.error(`❌ 에러: 알 수 없는 옵션입니다: ${arg}`);
       process.exit(1);
@@ -82,11 +118,106 @@ function parseCliArgs(args) {
       positional.push(arg);
     }
   }
+
+  if (hookAction) {
+    if (positional.length > 0 && !hookRepo) {
+      hookRepo = positional[0];
+    }
+    return {
+      configPath: null,
+      allowExecutableConfig,
+      strictCoverage,
+      full,
+      depth,
+      depthExplicit,
+      hookAction,
+      hookRepo: hookRepo || process.cwd(),
+    };
+  }
+
   if (positional.length > 1) {
     console.error('❌ 에러: 설정 파일은 하나만 지정할 수 있습니다.');
     process.exit(1);
   }
-  return { configPath: positional[0], allowExecutableConfig, strictCoverage };
+  return {
+    configPath: positional[0],
+    allowExecutableConfig,
+    strictCoverage,
+    full,
+    depth,
+    depthExplicit,
+    hookAction: null,
+    hookRepo: null,
+  };
+}
+
+function resolveGitHooksDir(repoPath) {
+  const absRepo = path.resolve(repoPath);
+  if (!fs.existsSync(absRepo)) {
+    throw new Error(`대상 경로가 존재하지 않습니다: ${absRepo}`);
+  }
+  try {
+    const out = execFileSync('git', ['-C', absRepo, 'rev-parse', '--git-dir'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const gitDir = path.isAbsolute(out) ? out : path.resolve(absRepo, out);
+    return path.join(gitDir, 'hooks');
+  } catch {
+    if (fs.existsSync(path.join(absRepo, '.git'))) {
+      return path.join(absRepo, '.git', 'hooks');
+    }
+    throw new Error(`Git 저장소가 아닙니다: ${absRepo}`);
+  }
+}
+
+function manageGitHooks(action, repoPath) {
+  const hooksDir = resolveGitHooksDir(repoPath);
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const analyzeScript = path.join(selfDir, 'skills', 'analyze', 'scripts', 'analyze.mjs');
+  const startMarker = '# >>> quarkify-hook >>>';
+  const endMarker = '# <<< quarkify-hook <<<';
+  const blockRe = /\n?# >>> quarkify-hook >>>[\s\S]*?# <<< quarkify-hook <<<\n?/g;
+  const managedBlock = [
+    startMarker,
+    `node ${JSON.stringify(analyzeScript)} "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true`,
+    endMarker,
+  ].join('\n');
+
+  const hookNames = ['post-commit', 'post-checkout'];
+  if (action === 'install') {
+    mkdirSync(hooksDir);
+    for (const name of hookNames) {
+      const hookPath = path.join(hooksDir, name);
+      let existing = fs.existsSync(hookPath) ? fs.readFileSync(hookPath, 'utf8') : '';
+      if (!existing.trim()) {
+        existing = `#!/bin/sh\n${managedBlock}\n`;
+      } else if (existing.includes(startMarker) && existing.includes(endMarker)) {
+        existing = existing.replace(blockRe, `\n${managedBlock}\n`).replace(/^\n+/, '');
+      } else {
+        const sep = existing.endsWith('\n') ? '' : '\n';
+        existing = `${existing}${sep}${managedBlock}\n`;
+      }
+      fs.writeFileSync(hookPath, existing, 'utf8');
+      fs.chmodSync(hookPath, 0o755);
+      console.log(`[+] Git hook 설치 완료: ${hookPath}`);
+    }
+  } else {
+    for (const name of hookNames) {
+      const hookPath = path.join(hooksDir, name);
+      if (!fs.existsSync(hookPath)) continue;
+      const existing = fs.readFileSync(hookPath, 'utf8');
+      if (!existing.includes(startMarker)) continue;
+      const stripped = existing.replace(blockRe, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (!stripped || stripped === '#!/bin/sh' || stripped === '#!/usr/bin/env sh') {
+        fs.rmSync(hookPath, { force: true });
+        console.log(`[-] Git hook 제거 완료: ${hookPath}`);
+      } else {
+        fs.writeFileSync(hookPath, `${stripped}\n`, 'utf8');
+        console.log(`[-] Quarkify 블록만 제거 (기존 hook 유지): ${hookPath}`);
+      }
+    }
+  }
 }
 
 async function loadConfig(absPath, allowExecutableConfig) {
@@ -115,10 +246,13 @@ function validateConfig(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     throw new Error('Config must be an object.');
   }
-  for (const field of ['srcDir', 'outDir']) {
-    if (typeof config[field] !== 'string' || config[field].trim() === '') {
-      throw new Error(`Config field '${field}' must be a non-empty string.`);
-    }
+  if (typeof config.srcDir !== 'string' || config.srcDir.trim() === '') {
+    throw new Error("Config field 'srcDir' must be a non-empty string.");
+  }
+  if (config.outDir === undefined) {
+    config.outDir = path.join(config.srcDir, '.quarkify', 'output');
+  } else if (typeof config.outDir !== 'string' || config.outDir.trim() === '') {
+    throw new Error("Config field 'outDir' must be a non-empty string.");
   }
   if (!Array.isArray(config.sourceFiles) || config.sourceFiles.length === 0 ||
       config.sourceFiles.some((file) => typeof file !== 'string' || file.trim() === '')) {
@@ -132,6 +266,9 @@ function validateConfig(config) {
         Object.entries(config.roleRules).some(([fragment, role]) => !fragment.trim() || typeof role !== 'string' || !role.trim())) {
       throw new Error("Config field 'roleRules' must map non-empty name fragments to role strings.");
     }
+  }
+  if (config.depth !== undefined && config.depth !== 'symbol' && config.depth !== 'stmt') {
+    throw new Error("Config field 'depth' must be 'symbol' or 'stmt'.");
   }
   return config;
 }
@@ -185,6 +322,11 @@ const DEFAULT_ROLE_RULES = {
   endpoint: 'web_endpoint',
   handler: 'web_endpoint',
   resolver: 'web_endpoint',
+  route: 'web_endpoint',
+  cshtml: 'web_endpoint',
+  pagemodel: 'web_endpoint',
+  'pages/': 'web_endpoint',
+  'page.': 'web_endpoint',
   serializer: 'presentation',
   presenter: 'presentation',
   repository: 'data_access',
@@ -192,6 +334,9 @@ const DEFAULT_ROLE_RULES = {
   mapper: 'data_access',
   entity: 'data_access',
   model: 'data_access',
+  store: 'data_access',
+  dbcontext: 'data_access',
+  database: 'data_access',
   scheduler: 'background_job',
   subscriber: 'event_handling',
   listener: 'event_handling',
@@ -245,15 +390,368 @@ function classifyPtxArg(raw, opcode) {
   return { kind: 'other', value: r, type: '' };
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'of',
+  'instanceof', 'new', 'else', 'yield', 'await', 'do', 'export', 'default',
+]);
+
+// Strip comments, string literals, and (for JS/TS) template literals / regex literals
+// or (for C#) preprocessor lines / raw / verbatim / interpolated strings
+// while preserving exact character length and every '\n' so line numbers stay 1:1.
+function stripCStyleCode(text, { isJs = false, isCs = false, hashComments = false } = {}) {
+  const n = text.length;
+  const out = new Array(n);
+  let i = 0;
+  let prevType = 'exprStart'; // 'exprStart' | 'exprEnd'
+  const templateStack = []; // brace depth inside ${...} for active JS template literals
+  const csInterpStack = []; // { braceDepth, verbatim } for active C# $"..." / $@"..." strings
+
+  const scanTemplateText = () => {
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '\\') {
+        out[i] = ' ';
+        if (i + 1 < n) {
+          out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        out[i++] = ' ';
+        prevType = 'exprEnd';
+        return;
+      }
+      if (ch === '$' && text[i + 1] === '{') {
+        out[i++] = ' ';
+        out[i++] = ' ';
+        templateStack.push(0);
+        prevType = 'exprStart';
+        return;
+      }
+      out[i++] = ch === '\n' ? '\n' : ' ';
+    }
+  };
+
+  const scanCsStringText = (verbatim, interpolated) => {
+    while (i < n) {
+      const ch = text[i];
+      if (!verbatim && ch === '\\') {
+        out[i] = ' ';
+        if (i + 1 < n) {
+          out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
+      if (verbatim && ch === '"' && text[i + 1] === '"') {
+        out[i++] = ' ';
+        out[i++] = ' ';
+        continue;
+      }
+      if (ch === '"') {
+        out[i++] = '"';
+        prevType = 'exprEnd';
+        return;
+      }
+      if (interpolated && ch === '{') {
+        if (text[i + 1] === '{') {
+          out[i++] = ' ';
+          out[i++] = ' ';
+          continue;
+        }
+        out[i++] = ' ';
+        csInterpStack.push({ braceDepth: 0, verbatim });
+        prevType = 'exprStart';
+        return;
+      }
+      if (interpolated && ch === '}' && text[i + 1] === '}') {
+        out[i++] = ' ';
+        out[i++] = ' ';
+        continue;
+      }
+      out[i++] = ch === '\n' ? '\n' : ' ';
+    }
+  };
+
+  while (i < n) {
+    const c = text[i];
+
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+      out[i++] = c;
+      continue;
+    }
+
+    if (c === '/' && text[i + 1] === '/') {
+      out[i++] = ' ';
+      out[i++] = ' ';
+      while (i < n && text[i] !== '\n') out[i++] = ' ';
+      continue;
+    }
+
+    if (c === '/' && text[i + 1] === '*') {
+      out[i++] = ' ';
+      out[i++] = ' ';
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
+        out[i] = text[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < n) { out[i++] = ' '; out[i++] = ' '; }
+      continue;
+    }
+
+    if (hashComments && c === '#') {
+      out[i++] = ' ';
+      while (i < n && text[i] !== '\n') out[i++] = ' ';
+      continue;
+    }
+
+    if (isCs && c === '#') {
+      let k = i - 1;
+      while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k--;
+      if (k < 0 || text[k] === '\n') {
+        out[i++] = ' ';
+        while (i < n && text[i] !== '\n') out[i++] = ' ';
+        continue;
+      }
+    }
+
+    if (isCs) {
+      let p = i;
+      while (p < n && text[p] === '$') p++;
+      if (text[p] === '"' && text[p + 1] === '"' && text[p + 2] === '"') {
+        let q = p;
+        while (q < n && text[q] === '"') q++;
+        const quoteLen = q - p;
+        while (i < q) out[i++] = ' ';
+        while (i < n) {
+          if (text[i] === '"') {
+            let run = 0;
+            while (i + run < n && text[i + run] === '"') run++;
+            if (run >= quoteLen) {
+              for (let r = 0; r < quoteLen; r++) out[i++] = ' ';
+              break;
+            }
+          }
+          out[i] = text[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+        prevType = 'exprEnd';
+        continue;
+      }
+
+      if ((c === '$' && text[i + 1] === '@' && text[i + 2] === '"') ||
+          (c === '@' && text[i + 1] === '$' && text[i + 2] === '"')) {
+        out[i++] = ' ';
+        out[i++] = ' ';
+        out[i++] = '"';
+        scanCsStringText(true, true);
+        continue;
+      }
+      if (c === '@' && text[i + 1] === '"') {
+        out[i++] = ' ';
+        out[i++] = '"';
+        scanCsStringText(true, false);
+        continue;
+      }
+      if (c === '$' && text[i + 1] === '"') {
+        out[i++] = ' ';
+        out[i++] = '"';
+        scanCsStringText(false, true);
+        continue;
+      }
+    }
+
+    if (c === '"' || c === "'") {
+      const quote = c;
+      out[i++] = quote;
+      while (i < n) {
+        const ch = text[i];
+        if (ch === '\\') {
+          out[i] = ' ';
+          if (i + 1 < n) {
+            out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
+            i += 2;
+          } else {
+            i++;
+          }
+          continue;
+        }
+        if (ch === quote) {
+          out[i++] = quote;
+          break;
+        }
+        out[i++] = ch === '\n' ? '\n' : ' ';
+      }
+      prevType = 'exprEnd';
+      continue;
+    }
+
+    if (isJs && c === '`') {
+      out[i++] = ' ';
+      scanTemplateText();
+      continue;
+    }
+
+    if (isJs && c === '/' && prevType === 'exprStart' && text[i - 1] !== '<' && text[i + 1] !== '>') {
+      let look = i + 1;
+      let inCls = false;
+      let hasClosingSlash = false;
+      while (look < n && text[look] !== '\n') {
+        const lch = text[look];
+        if (lch === '\\') { look += 2; continue; }
+        if (lch === '[') { inCls = true; look++; continue; }
+        if (lch === ']' && inCls) { inCls = false; look++; continue; }
+        if (lch === '/' && !inCls) { hasClosingSlash = true; break; }
+        look++;
+      }
+      if (hasClosingSlash) {
+        out[i++] = ' ';
+        let inClass = false;
+        while (i < n) {
+          const ch = text[i];
+          if (ch === '\n') { out[i++] = '\n'; break; }
+          if (ch === '\\') {
+            out[i] = ' ';
+            if (i + 1 < n && text[i + 1] !== '\n') { out[i + 1] = ' '; i += 2; }
+            else i++;
+            continue;
+          }
+          if (ch === '[') { inClass = true; out[i++] = ' '; continue; }
+          if (ch === ']' && inClass) { inClass = false; out[i++] = ' '; continue; }
+          if (ch === '/' && !inClass) { out[i++] = ' '; break; }
+          out[i++] = ' ';
+        }
+        while (i < n && /[a-zA-Z]/.test(text[i])) out[i++] = ' ';
+        prevType = 'exprEnd';
+        continue;
+      }
+    }
+
+    if (isJs && templateStack.length > 0) {
+      if (c === '{') {
+        templateStack[templateStack.length - 1]++;
+        out[i++] = c;
+        prevType = 'exprStart';
+        continue;
+      }
+      if (c === '}') {
+        if (templateStack[templateStack.length - 1] === 0) {
+          templateStack.pop();
+          out[i++] = ' ';
+          scanTemplateText();
+          continue;
+        }
+        templateStack[templateStack.length - 1]--;
+        out[i++] = c;
+        prevType = 'exprStart';
+        continue;
+      }
+    }
+
+    if (isCs && csInterpStack.length > 0) {
+      const top = csInterpStack[csInterpStack.length - 1];
+      if (c === '{') {
+        top.braceDepth++;
+        out[i++] = c;
+        prevType = 'exprStart';
+        continue;
+      }
+      if (c === '}') {
+        if (top.braceDepth === 0) {
+          csInterpStack.pop();
+          out[i++] = ' ';
+          scanCsStringText(top.verbatim, true);
+          continue;
+        }
+        top.braceDepth--;
+        out[i++] = c;
+        prevType = 'exprStart';
+        continue;
+      }
+    }
+
+    if (/[A-Za-z0-9_$]/.test(c)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(text[i])) {
+        out[i] = text[i];
+        i++;
+      }
+      const word = text.slice(start, i);
+      prevType = REGEX_PREFIX_KEYWORDS.has(word) ? 'exprStart' : 'exprEnd';
+      continue;
+    }
+
+    out[i++] = c;
+    if (c === ')' || c === ']') {
+      prevType = 'exprEnd';
+    } else if (c === '+' && text[i] === '+') {
+      out[i++] = '+';
+      prevType = 'exprEnd';
+    } else if (c === '-' && text[i] === '-') {
+      out[i++] = '-';
+      prevType = 'exprEnd';
+    } else {
+      prevType = 'exprStart';
+    }
+  }
+
+  return out.join('');
+}
+
+function stripGenerics(s) {
+  let prev = s;
+  while (true) {
+    const next = prev.replace(/<[^<>]*>/g, '');
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+function blankGenerics(s) {
+  let prev = s;
+  while (true) {
+    const next = prev.replace(/<[^<>]*>/g, (m) => ' '.repeat(m.length));
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+function countDelimiters(line) {
+  let braceDelta = 0;
+  let parenDelta = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '{') braceDelta++;
+    else if (c === '}') braceDelta--;
+    else if (c === '(') parenDelta++;
+    else if (c === ')') parenDelta--;
+  }
+  return { braceDelta, parenDelta };
+}
+
 // ─── Zig struct 필드 파서 (Zig Struct Field Parser) ───
 function parseZigStructFields(body) {
   const fields = [];
-  const lines = body.split('\n');
-  for (const raw of lines) {
-    let l = raw.replace(/\/\/.*/g, '').trim();
-    if (!l || l.startsWith('pub ') || l.startsWith('fn ') ||
-        l.startsWith('const ') || l.startsWith('var ')) continue;
-    const m = l.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^,;=]+)(?:=\s*([^,;]+))?[,;]?\s*$/);
+  const rawLines = body.split('\n');
+  const cleanLines = stripCStyleCode(body).split('\n');
+  let braceDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const clean = cleanLines[i].trim();
+    const atTop = braceDepth === 0 && parenDepth === 0;
+    const { braceDelta, parenDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    parenDepth += parenDelta;
+    if (!atTop || !clean || clean.startsWith('pub ') || clean.startsWith('fn ') ||
+        clean.startsWith('const ') || clean.startsWith('var ') || clean.startsWith('export ') ||
+        clean.includes('{') || clean.includes('(')) continue;
+    const rawTrimmed = rawLines[i].replace(/\/\/.*/g, '').trim();
+    const m = rawTrimmed.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^,;=]+?)(?:\s*=\s*([^,;]+))?[,;]?\s*$/);
     if (!m) continue;
     fields.push({ name: m[1].trim(), type: (m[2] || '').trim(), default: (m[3] || '').trim() });
   }
@@ -263,10 +761,19 @@ function parseZigStructFields(body) {
 // ─── Java class/interface 필드 파서 (Java Class/Interface Field Parser) ───
 function parseJavaFields(body) {
   const fields = [];
-  const lines = body.split('\n');
-  for (const raw of lines) {
-    let l = raw.replace(/\/\/.*/g, '').trim();
-    if (!l || l.includes('(') || l.includes(')') || l.startsWith('class ') || l.startsWith('interface ') || l.startsWith('public class ')) continue;
+  const rawLines = body.split('\n');
+  const cleanLines = stripCStyleCode(body).split('\n');
+  let braceDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const clean = cleanLines[i].trim();
+    const atTop = braceDepth === 0 && parenDepth === 0;
+    const { braceDelta, parenDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    parenDepth += parenDelta;
+    if (!atTop || !clean || clean.includes('(') || clean.includes(')') || clean.includes('{') ||
+        /^(?:class|interface|enum|record|public\s+class)\b/.test(clean)) continue;
+    const l = rawLines[i].replace(/\/\/.*/g, '').trim();
     const m = l.match(/^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|transient\s+|volatile\s+)*([a-zA-Z0-9_<>\[\]]+)\s+([a-zA-Z0-9_]+)\s*(?:=\s*([^;]+))?;\s*$/);
     if (!m) continue;
     fields.push({ name: m[2].trim(), type: m[1].trim(), default: (m[3] || '').trim() });
@@ -275,20 +782,172 @@ function parseJavaFields(body) {
 }
 
 // ─── JS/TS class/interface 필드 파서 (JS/TS Class/Interface Field Parser) ───
+const JS_NON_FIELD_KEYWORDS = new Set([
+  'break', 'continue', 'return', 'throw', 'debugger', 'else', 'try', 'finally', 'do',
+  'case', 'default', 'import', 'export', 'class', 'interface', 'function', 'const',
+  'let', 'var', 'if', 'for', 'while', 'switch', 'new', 'super', 'this', 'await', 'yield',
+]);
+
 function parseJSFields(body) {
   const fields = [];
-  const lines = body.split('\n');
-  for (const raw of lines) {
-    let l = raw.replace(/\/\/.*/g, '').trim();
-    if (!l || l.includes('(') || l.includes(')') || l.startsWith('class ') || l.startsWith('interface ') || l.startsWith('export class ') || l.startsWith('export interface ')) continue;
-    // JS/TS 프로퍼티 정규식 (JS/TS Property Regex)
-    const m = l.match(/^\s*(?:(?:public|private|protected|readonly|static)\s+)*([a-zA-Z0-9_]+)(\?)?(?:\s*:\s*([^=;]+))?(?:\s*=\s*([^;]+))?;\s*$/);
+  const rawLines = body.split('\n');
+  const cleanLines = stripCStyleCode(body, { isJs: true }).split('\n');
+  let braceDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const clean = cleanLines[i].trim();
+    const atTop = braceDepth === 0 && parenDepth === 0;
+    const { braceDelta, parenDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    parenDepth += parenDelta;
+    if (!atTop || !clean || clean.includes('(') || clean.includes(')') ||
+        clean.includes('{') || clean.includes('}') || clean.includes('=>')) continue;
+    const l = rawLines[i].replace(/\/\/.*/g, '').trim();
+    const m = l.match(/^\s*((?:(?:public|private|protected|readonly|static|declare|override)\s+)*)(#?[a-zA-Z_$][a-zA-Z0-9_$]*)(\?)?(?:\s*:\s*([^=;]+))?(?:\s*=\s*([^;]+))?;\s*$/);
     if (!m) continue;
-    fields.push({
-      name: m[1].trim(),
-      type: (m[3] || '').trim(),
-      default: (m[4] || '').trim()
-    });
+    const modifiers = m[1].trim();
+    const name = m[2].trim();
+    const opt = m[3] || '';
+    const type = (m[4] || '').trim();
+    const defVal = (m[5] || '').trim();
+    if (JS_NON_FIELD_KEYWORDS.has(name)) continue;
+    if (!modifiers && !opt && !type && !defVal && !name.startsWith('#')) continue;
+    fields.push({ name, type, default: defVal });
+  }
+  return fields;
+}
+
+// ─── C# class/struct/record 필드 및 프로퍼티 파서 (C# Field & Property Parser) ───
+const CS_MODIFIER_RE = /^(?:public|private|internal|protected|static|readonly|const|volatile|new|override|virtual|abstract|sealed|required|partial|unsafe|extern)\s+/;
+const CS_METHOD_MODIFIER_RE = /^(?:public|private|internal|protected|static|async|readonly|const|volatile|new|override|virtual|abstract|sealed|required|partial|unsafe|extern)\s+/;
+
+function parseCSharpFields(body) {
+  const fields = [];
+  const rawLines = body.split('\n');
+  const cleanLines = stripCStyleCode(body, { isCs: true }).split('\n');
+  let braceDepth = 0;
+  let parenDepth = 0;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const clean = cleanLines[i].trim();
+    const atTop = braceDepth === 0 && parenDepth === 0;
+    const { braceDelta, parenDelta } = countDelimiters(clean);
+    braceDepth += braceDelta;
+    parenDepth += parenDelta;
+    if (!atTop || !clean || clean.startsWith('[')) continue;
+    if (/^(?:class|interface|struct|record|enum|namespace|using)\b/.test(clean)) continue;
+    if (/^(?:public|private|internal|protected|static|sealed|abstract|partial|readonly|ref)\s+.*?\b(?:class|interface|struct|record|enum)\b/.test(clean)) continue;
+
+    let stmt = clean;
+    while (CS_MODIFIER_RE.test(stmt)) stmt = stmt.replace(CS_MODIFIER_RE, '');
+
+    // Auto-property: Type Name { get; set; } [= ...;]
+    const propM = stmt.match(/^([A-Za-z_][A-Za-z0-9_<>,\s.\[\]?]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]*\b(?:get|set|init)\b/);
+    if (propM && !propM[1].includes('(')) {
+      const eqMatch = rawLines[i].match(/\}\s*=\s*([^;]+);/);
+      fields.push({
+        name: propM[2].trim(),
+        type: propM[1].trim(),
+        default: eqMatch ? eqMatch[1].trim() : '',
+      });
+      continue;
+    }
+
+    // Expression-bodied property: Type Name => expr; (no '(' before '=>')
+    const exprPropM = stmt.match(/^([A-Za-z_][A-Za-z0-9_<>,\s.\[\]?]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=>/);
+    if (exprPropM && !exprPropM[1].includes('(')) {
+      fields.push({
+        name: exprPropM[2].trim(),
+        type: exprPropM[1].trim(),
+        default: '',
+      });
+      continue;
+    }
+
+    // Standard field: Type name [= default];
+    if (!clean.includes('(') && !clean.includes(')') && !clean.includes('{') && !clean.includes('=>')) {
+      let rawStmt = rawLines[i].replace(/\/\/.*/g, '').trim();
+      while (CS_MODIFIER_RE.test(rawStmt)) rawStmt = rawStmt.replace(CS_MODIFIER_RE, '');
+      const fieldM = rawStmt.match(/^([A-Za-z_][A-Za-z0-9_<>,\s.\[\]?]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^;]+))?;\s*$/);
+      if (fieldM && !fieldM[1].includes('return') && !fieldM[1].includes('throw')) {
+        fields.push({
+          name: fieldM[2].trim(),
+          type: fieldM[1].trim(),
+          default: (fieldM[3] || '').trim(),
+        });
+      }
+    }
+  }
+  return fields;
+}
+
+function parseCSharpPrimaryConstructorParams(rawHeader, typeName) {
+  if (!rawHeader || !typeName) return [];
+  const cleanHeader = stripCStyleCode(rawHeader, { isCs: true });
+  const nameRe = new RegExp(`\\b(?:record(?:\\s+(?:class|struct))?|class|struct)\\s+${typeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  const nm = nameRe.exec(cleanHeader);
+  if (!nm) return [];
+  let idx = nm.index + nm[0].length;
+  // Skip optional generic type parameters <...>
+  while (idx < cleanHeader.length && /\s/.test(cleanHeader[idx])) idx++;
+  if (cleanHeader[idx] === '<') {
+    let gDepth = 0;
+    while (idx < cleanHeader.length) {
+      if (cleanHeader[idx] === '<') gDepth++;
+      else if (cleanHeader[idx] === '>') {
+        gDepth--;
+        if (gDepth === 0) { idx++; break; }
+      }
+      idx++;
+    }
+    while (idx < cleanHeader.length && /\s/.test(cleanHeader[idx])) idx++;
+  }
+  if (cleanHeader[idx] !== '(') return [];
+  let pDepth = 0;
+  let end = -1;
+  for (let k = idx; k < cleanHeader.length; k++) {
+    if (cleanHeader[k] === '(') pDepth++;
+    else if (cleanHeader[k] === ')') {
+      pDepth--;
+      if (pDepth === 0) { end = k; break; }
+    }
+  }
+  if (end <= idx + 1) return [];
+  const paramStr = rawHeader.slice(idx + 1, end);
+  const parts = splitParamsTopLevel(paramStr);
+  const fields = [];
+  for (const part of parts) {
+    let p = part.trim();
+    if (!p) continue;
+    // Strip leading C# parameter/property attributes: `[property: JsonPropertyName("id")]`
+    while (p.startsWith('[')) {
+      let bDepth = 0;
+      let closeIdx = -1;
+      for (let k = 0; k < p.length; k++) {
+        if (p[k] === '[') bDepth++;
+        else if (p[k] === ']') {
+          bDepth--;
+          if (bDepth === 0) { closeIdx = k; break; }
+        }
+      }
+      if (closeIdx < 0) break;
+      p = p.slice(closeIdx + 1).trim();
+    }
+    p = p.replace(/^(?:params|in|ref|out|scoped)\s+/g, '').trim();
+    let defaultVal = '';
+    const eqIdx = p.indexOf('=');
+    if (eqIdx > 0) {
+      defaultVal = p.slice(eqIdx + 1).trim();
+      p = p.slice(0, eqIdx).trim();
+    }
+    const pm = p.match(/^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (pm) {
+      fields.push({
+        type: pm[1].trim(),
+        name: pm[2].trim(),
+        default: defaultVal,
+      });
+    }
   }
   return fields;
 }
@@ -766,10 +1425,10 @@ class PythonIndentParser {
     return m ? m[1].length : 0;
   }
 
-  parse(startIndex = 0, parentIndent = -1) {
+  parse(startIndex = 0, parentIndent = -1, endIndex = this.lines.length) {
     const nodes = [];
     let i = startIndex;
-    while (i < this.lines.length) {
+    while (i < endIndex) {
       const line = this.lines[i];
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) {
@@ -782,9 +1441,9 @@ class PythonIndentParser {
         break;
       }
 
-      let bodyLines = [];
+      let lastBodyIdx = i;
       let j = i + 1;
-      while (j < this.lines.length) {
+      while (j < endIndex) {
         const nextLine = this.lines[j];
         const nextTrimmed = nextLine.trim();
         if (!nextTrimmed || nextTrimmed.startsWith('#')) {
@@ -793,7 +1452,7 @@ class PythonIndentParser {
         }
         const nextIndent = this.getIndent(nextLine);
         if (nextIndent > indent) {
-          bodyLines.push(nextLine);
+          lastBodyIdx = j;
           j++;
         } else {
           break;
@@ -818,12 +1477,15 @@ class PythonIndentParser {
         }
       }
 
+      const body = lastBodyIdx > i ? this.parse(i + 1, indent, lastBodyIdx + 1) : [];
       let node = {
         line: trimmed,
         indent,
         index: i,
+        startLine: i + 1,
+        endLine: lastBodyIdx + 1,
         decorators,
-        body: bodyLines.length > 0 ? new PythonIndentParser(bodyLines).parse(0, indent) : []
+        body,
       };
 
       let kind = 'stmt';
@@ -874,7 +1536,7 @@ class PythonIndentParser {
 // ─── 블록 노드 → 폴더 트리 실체화 (Block Node to Folder Tree Realization) ───
 //
 // Shared by every block-structured language whose parser emits the
-// { line, index, kind, name, decorators, body[] } node shape — currently
+// { line, index, startLine, endLine, kind, name, decorators, body[] } node shape — currently
 // PythonIndentParser and RubyEndParser. The parsers differ (indent depth vs
 // `end` keyword); the tree they describe does not, so only one emitter exists.
 const BLOCK_STMT_KINDS = new Set([
@@ -882,7 +1544,18 @@ const BLOCK_STMT_KINDS = new Set([
   'when', 'try', 'except', 'rescue', 'finally', 'ensure', 'begin', 'do', 'return',
 ]);
 
-function emitBlockNode(node, parentPath, idx) {
+function emitBlockNode(node, parentPath, idx, opts = { depth: 'symbol', insideFn: false }) {
+  const isScope = node.kind === 'class' || node.kind === 'module' || node.kind === 'fn';
+  const isSymbolVar = node.kind === 'var' && !opts.insideFn;
+  const isStmtOnly = !isScope && node.kind !== 'annotation' && !isSymbolVar;
+
+  if (opts.depth === 'symbol' && isStmtOnly) {
+    if (node.body && node.body.length > 0) {
+      emitBlockList(node.body, parentPath, opts);
+    }
+    return;
+  }
+
   const prefix = `stmt_${idx}`;
   let stmtName = `${prefix}__expr`;
 
@@ -895,6 +1568,10 @@ function emitBlockNode(node, parentPath, idx) {
 
   const dir = path.join(parentPath, stmtName);
   ensureDir(dir);
+
+  if ((isScope || isSymbolVar) && node.startLine != null && node.endLine != null) {
+    ensureDir(path.join(dir, `loc__L${node.startLine}-${node.endLine}`));
+  }
 
   // A Ruby class-body macro (`has_many :posts`, `validates :name, presence: true`)
   // is the structural twin of a Spring annotation, so it lands in the same
@@ -930,9 +1607,7 @@ function emitBlockNode(node, parentPath, idx) {
     }
   }
 
-  const isScope = node.kind === 'class' || node.kind === 'module' || node.kind === 'fn';
-
-  if (!isScope && node.kind !== 'annotation') {
+  if (opts.depth === 'stmt' && !isScope && node.kind !== 'annotation') {
     const line = node.line;
     const callMatches = line.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g);
     for (const m of callMatches) {
@@ -946,13 +1621,13 @@ function emitBlockNode(node, parentPath, idx) {
   if (node.body && node.body.length > 0) {
     const bodyDir = isScope ? dir : path.join(dir, 'body');
     ensureDir(bodyDir);
-    emitBlockList(node.body, bodyDir);
+    emitBlockList(node.body, bodyDir, { depth: opts.depth, insideFn: opts.insideFn || node.kind === 'fn' });
   }
 }
 
-function emitBlockList(nodes, parentPath) {
+function emitBlockList(nodes, parentPath, opts = { depth: 'symbol', insideFn: false }) {
   for (let i = 0; i < nodes.length; i++) {
-    emitBlockNode(nodes[i], parentPath, i);
+    emitBlockNode(nodes[i], parentPath, i, opts);
   }
 }
 
@@ -1161,7 +1836,16 @@ class RubyEndParser {
     this.skipHeredocs(code);
 
     const info = classifyRubyLine(trimmed);
-    const head = { line: trimmed, index, decorators: [], kind: info.kind, name: info.name, body: [] };
+    const head = {
+      line: trimmed,
+      index,
+      startLine: index + 1,
+      endLine: this.i,
+      decorators: [],
+      kind: info.kind,
+      name: info.name,
+      body: [],
+    };
 
     // A leaf: no block opened, or opened and closed on the same line
     // (`def foo; end`, `if x then y end`).
@@ -1176,12 +1860,22 @@ class RubyEndParser {
     let cur = head;
     for (;;) {
       cur.body = this.parseUntilTerminator();
+      cur.endLine = this.i;
       if (this.i >= this.lines.length) break;
       const t = stripRubyInline(this.lines[this.i]).trim();
       const branch = t.match(RUBY_BRANCH);
       if (branch) {
         this.i++;
-        const node = { line: t, index: this.i - 1, decorators: [], kind: branch[1] === 'in' ? 'when' : branch[1], name: '', body: [] };
+        const node = {
+          line: t,
+          index: this.i - 1,
+          startLine: this.i,
+          endLine: this.i,
+          decorators: [],
+          kind: branch[1] === 'in' ? 'when' : branch[1],
+          name: '',
+          body: [],
+        };
         if (isScope) head.body.push(node);
         else chain.push(node);
         cur = node;
@@ -1190,6 +1884,7 @@ class RubyEndParser {
       if (/^end\b/.test(t)) this.i++;
       break;
     }
+    head.endLine = this.i;
     return chain;
   }
 }
@@ -1337,15 +2032,69 @@ function readElf64(absPath) {
   };
 }
 
+const CALLABLE_KINDS = new Set([
+  'fn', 'method', 'kernel', 'device_fn', 'host_fn', 'metal_kernel', 'objc_method', 'ptx_entry',
+]);
+
+const CALL_KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'sizeof',
+  'new', 'super', 'def', 'class', 'function', 'import', 'from', 'try', 'except',
+  'rescue', 'with', 'elif', 'unless', 'until', 'case', 'when', 'print', 'puts',
+  'throw', 'await', 'yield', 'delete', 'void', 'require', 'include', 'match',
+  'assert', 'orelse', 'defer', 'errdefer', 'comptime', 'static_cast', 'reinterpret_cast',
+  'ensure', 'finally', 'constructor',
+]);
+
+function extractCallsFromCode(cleanBody, selfName, ext) {
+  if (!cleanBody) return [];
+  const calls = new Map();
+  const isRuby = ext === '.rb';
+  const re = isRuby
+    ? /(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*[?!]?)\s*\(/g
+    : /(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  for (const m of cleanBody.matchAll(re)) {
+    const receiver = m[1] || '';
+    const name = m[2];
+    if (!name || CALL_KEYWORDS.has(name)) continue;
+    if (!receiver && name === selfName) continue;
+    const key = `${receiver}.${name}`;
+    if (!calls.has(key)) calls.set(key, { receiver, name });
+  }
+  return [...calls.values()];
+}
+
+function createDirSymlink(targetAbs, linkAbs) {
+  ensureDir(path.dirname(linkAbs));
+  try {
+    fs.lstatSync(linkAbs);
+    fs.rmSync(linkAbs, { recursive: true, force: true });
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const relTarget = path.relative(path.dirname(linkAbs), targetAbs) || '.';
+  try {
+    fs.symlinkSync(relTarget, linkAbs, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (err) {
+    if (err.code === 'EPERM' || err.code === 'EACCES') {
+      mkdirSync(linkAbs);
+    } else {
+      throw err;
+    }
+  }
+}
+
 // ─── 엔진 (Engine) ───
 class QuarkFolderEngine {
-  constructor(outputDir) {
+  constructor(outputDir, { depth = 'symbol' } = {}) {
     this.outputDir = outputDir;
+    this.depth = depth;
     this.quarkDir = path.join(outputDir, 'quark');
     this.mirrorDir = path.join(outputDir, '_mirror');
     this.axonDir = path.join(outputDir, '_axon');
-    this.mirrors = { by_kind: {}, by_role: {}, by_file: {}, by_depth: {}, by_perf_band: {} };
-    this.axons = [];
+    this.manifestPath = path.join(outputDir, '.quarkify-manifest.json');
+    this.mirrors = { by_kind: {}, by_role: {}, by_file: {}, by_perf_band: {} };
+    this.symbols = [];
+    this.callEdges = [];
     this.byOpcodeSites = {};
     this.perfEntries = 0;
     // Symbol coverage audit: what a deliberately naive scan expects to find,
@@ -1353,6 +2102,48 @@ class QuarkFolderEngine {
     this.expectedSymbols = [];
     this.filePaths = new Map();
     this.fileFolders = new Map();
+    this._currentFileRecord = null;
+    this._pythonVersion = null;
+  }
+
+  roleFor(...candidates) {
+    for (const c of candidates) {
+      if (!c) continue;
+      const role = guessRole(c);
+      if (role !== 'general') return role;
+    }
+    return 'general';
+  }
+
+  recordSymbol({ file, startLine = null, endLine = null, kind, container = '', name, role = 'general', quarkRelPath, rawCalls = [] }) {
+    const sym = {
+      file,
+      startLine,
+      endLine,
+      kind,
+      container: container || '',
+      name,
+      role,
+      quarkRelPath,
+      rawCalls,
+      callsCount: 0,
+      calledByCount: 0,
+    };
+    this.symbols.push(sym);
+    if (this._currentFileRecord) {
+      this._currentFileRecord.symbols.push({
+        file,
+        startLine,
+        endLine,
+        kind,
+        container: sym.container,
+        name,
+        role,
+        quarkRelPath,
+        rawCalls,
+      });
+    }
+    return sym;
   }
 
   // ─── File folder names must be injective ───
@@ -1410,11 +2201,13 @@ class QuarkFolderEngine {
   // reported: declared in the source but missing from the tree.
   static NAIVE_SYMBOL_SCANS = {
     '.zig': /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
-    '.py': /^[ \t]*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm,
+    '.py': /^[ \t]*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm,
     '.js': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
+    '.jsx': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
     '.mjs': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
     '.cjs': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
     '.ts': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
+    '.tsx': /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
     '.rb': /^[ \t]*def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*[?!=]?)/gm,
   };
 
@@ -1432,7 +2225,18 @@ class QuarkFolderEngine {
 
   // Strip line/block comments and string bodies so a `fn` inside prose or a
   // literal is not reported as a missing symbol.
-  static stripNonCode(text) {
+  static stripNonCode(text, ext = '') {
+    if (JS_FAMILY_EXTENSIONS.has(ext)) {
+      return stripCStyleCode(text, { isJs: true });
+    }
+    if (ext === '.cs') {
+      return stripCStyleCode(text, { isCs: true });
+    }
+    if (ext === '.zig' || ext === '.java' || ext === '.cpp' || ext === '.cc' ||
+        ext === '.cxx' || ext === '.h' || ext === '.hpp' || ext === '.cu' ||
+        ext === '.cuh' || ext === '.metal') {
+      return stripCStyleCode(text, { isJs: false });
+    }
     return text
       .replace(/\/\*[\s\S]*?\*\//g, ' ')
       .replace(/\/\/[^\n]*/g, ' ')
@@ -1441,14 +2245,107 @@ class QuarkFolderEngine {
       .replace(/'(?:[^'\\\n]|\\.)*'/g, "''");
   }
 
+  static scanJsClassMethods(code) {
+    const names = [];
+    const lines = code.split('\n');
+    let depth = 0;
+    let classDepth = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      const { braceDelta } = countDelimiters(line);
+      if (classDepth < 0 && /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\b/.test(trimmed) && line.includes('{')) {
+        classDepth = depth + 1;
+      } else if (classDepth >= 0 && depth === classDepth) {
+        const mm = trimmed.match(/^(?:(?:public|private|protected|static|readonly|override|abstract|declare|async)\s+)*(?:(?:get|set)\s+)?(?:\*\s*)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{;=]+?)?\s*\{/);
+        if (mm && !/^(if|else|for|while|switch|catch|with|return|throw|new|delete|typeof|void|await|yield|case|default|try|finally|do|super|function|class|interface)$/.test(mm[1])) {
+          names.push(mm[1]);
+        }
+      }
+      depth += braceDelta;
+      if (classDepth >= 0 && depth < classDepth) {
+        classDepth = -1;
+      }
+    }
+    return names;
+  }
+
+  static scanCSharpMethods(code) {
+    const names = [];
+    const lines = code.split('\n');
+    let depth = 0;
+    let parenDepth = 0;
+    const typeDepths = [];
+    let pendingTypeOpen = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      const { braceDelta, parenDelta } = countDelimiters(line);
+      const nextDepth = depth + braceDelta;
+
+      const atTypeBody = typeDepths.length > 0 && depth === typeDepths[typeDepths.length - 1] && parenDepth === 0;
+      const isTypeDecl = /^(?:(?:public|private|internal|protected|static|sealed|abstract|partial|readonly|ref|file|new)\s+)*(?:record(?:\s+(?:class|struct))?|class|interface|struct|enum)\b/.test(trimmed);
+      if (atTypeBody && !isTypeDecl && !trimmed.startsWith('[') && !trimmed.includes('=')) {
+        const cleanSig = stripGenerics(trimmed);
+        const mm = cleanSig.match(/^(?:(?:public|private|internal|protected|static|async|virtual|override|abstract|sealed|new|partial|unsafe|extern|readonly)\s+)+(?:[A-Za-z_][A-Za-z0-9_.\[\]?\s]*?|\([^)]*\))\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+        if (mm && !/^(class|interface|struct|record|enum|if|else|for|foreach|while|switch|catch|using|lock|return|new|throw|await|yield)$/.test(mm[1])) {
+          names.push(mm[1]);
+        }
+      }
+
+      if (pendingTypeOpen) {
+        if (braceDelta > 0) {
+          typeDepths.push(nextDepth);
+          pendingTypeOpen = false;
+        } else if (trimmed.endsWith(';') && parenDepth === 0) {
+          pendingTypeOpen = false;
+        }
+      } else if (parenDepth === 0 && /^\s*(?:(?:public|private|internal|protected|static|sealed|abstract|partial|readonly|ref|file|new)\s+)*(?:record(?:\s+(?:class|struct))?|class|interface|struct)\b/.test(trimmed)) {
+        if (braceDelta > 0) {
+          typeDepths.push(nextDepth);
+        } else if (!trimmed.endsWith(';')) {
+          pendingTypeOpen = true;
+        }
+      }
+
+      depth = nextDepth;
+      parenDepth = Math.max(0, parenDepth + parenDelta);
+      while (typeDepths.length > 0 && depth < typeDepths[typeDepths.length - 1]) {
+        typeDepths.pop();
+      }
+    }
+    return names;
+  }
+
   recordExpectedSymbols(text, ext, relPath, fileFolderName) {
     const pattern = QuarkFolderEngine.NAIVE_SYMBOL_SCANS[ext];
-    if (!pattern) return; // no independent scan for this language yet
-    const names = new Set();
     const preStrip = QuarkFolderEngine.SOURCE_PRE_STRIPS[ext];
-    const code = QuarkFolderEngine.stripNonCode(preStrip ? preStrip(text) : text);
-    for (const match of code.matchAll(pattern)) names.add(match[1]);
-    if (names.size) this.expectedSymbols.push({ relPath, fileFolderName, names, ext });
+    const code = QuarkFolderEngine.stripNonCode(preStrip ? preStrip(text) : text, ext);
+    const names = new Set();
+    if (pattern) {
+      for (const match of code.matchAll(pattern)) names.add(match[1]);
+    }
+    if (JS_FAMILY_EXTENSIONS.has(ext)) {
+      for (const methodName of QuarkFolderEngine.scanJsClassMethods(code)) {
+        names.add(methodName);
+      }
+    }
+    if (ext === '.cs') {
+      for (const methodName of QuarkFolderEngine.scanCSharpMethods(code)) {
+        names.add(methodName);
+      }
+    }
+    if (names.size) {
+      this.expectedSymbols.push({ relPath, fileFolderName, names, ext });
+      if (this._currentFileRecord) {
+        this._currentFileRecord.expectedSymbols = {
+          relPath,
+          fileFolderName,
+          names: [...names],
+          ext,
+        };
+      }
+    }
   }
 
   auditSymbolCoverage() {
@@ -1495,34 +2392,66 @@ class QuarkFolderEngine {
     mkdirSync(this.axonDir);
   }
 
-  processFile(absPath, relPath) {
-    // A compiled artifact is not text, and reading it as UTF-8 would corrupt it
-    // before we ever get to look. Sniff the ELF magic from the raw bytes first.
-    if (isElfFile(absPath)) {
-      const binFolderName = this.fileFolderName(relPath).replace(/^file__/, 'binary__');
-      const binQuarkPath = path.join(this.quarkDir, binFolderName);
-      mkdirSync(binQuarkPath);
-      this.processElf(absPath, binQuarkPath, relPath);
-      return;
+  getPythonVersionTag() {
+    if (this._pythonVersion !== null) return this._pythonVersion;
+    let pyVer = 'unknown';
+    try {
+      pyVer = execSync('python3 --version', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch {
+      try {
+        pyVer = execSync('python --version', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      } catch {}
     }
+    this._pythonVersion = pyVer.replace(/[^0-9.]/g, '').replace(/\./g, '_');
+    return this._pythonVersion;
+  }
 
-    const text = fs.readFileSync(absPath, 'utf-8');
-    const lines = text.split('\n');
-    const ext = path.extname(absPath);
-    const fileFolderName = this.fileFolderName(relPath);
-    this.filePaths.set(fileFolderName, relPath);
-    const fileQuarkPath = path.join(this.quarkDir, fileFolderName);
-    mkdirSync(fileQuarkPath);
-    this.recordExpectedSymbols(text, ext, relPath, fileFolderName);
+  processFile(absPath, relPath) {
+    const fileFolder = this.fileFolderName(relPath);
+    const record = {
+      fileFolder,
+      isBinary: false,
+      symbols: [],
+      mirrors: [],
+      expectedSymbols: null,
+      perfEntries: 0,
+      byOpcodeSites: {},
+    };
+    this._currentFileRecord = record;
 
-    if (ext === '.ptx') { this.processPTX(text, fileQuarkPath, relPath); return; }
-    if (ext === '.metal') { this.processMetal(text, fileQuarkPath, relPath); return; }
-    if (ext === '.m' || ext === '.mm') { this.processObjC(text, fileQuarkPath, relPath); return; }
-    if (ext === '.py') { this.processPython(text, fileQuarkPath, relPath); return; }
-    if (ext === '.rb') { this.processRuby(text, fileQuarkPath, relPath); return; }
+    try {
+      // A compiled artifact is not text, and reading it as UTF-8 would corrupt it
+      // before we ever get to look. Sniff the ELF magic from the raw bytes first.
+      if (isElfFile(absPath)) {
+        const binFolderName = fileFolder.replace(/^file__/, 'binary__');
+        record.fileFolder = binFolderName;
+        record.isBinary = true;
+        const binQuarkPath = path.join(this.quarkDir, binFolderName);
+        mkdirSync(binQuarkPath);
+        this.processElf(absPath, binQuarkPath, relPath);
+        return record;
+      }
 
-    // Zig / .cu / .cuh — symbol detection + recursive fn body for Zig
-    this.processCStyle(text, lines, ext, fileQuarkPath, relPath);
+      const text = fs.readFileSync(absPath, 'utf-8');
+      const lines = text.split('\n');
+      const ext = path.extname(absPath);
+      this.filePaths.set(fileFolder, relPath);
+      const fileQuarkPath = path.join(this.quarkDir, fileFolder);
+      mkdirSync(fileQuarkPath);
+      this.recordExpectedSymbols(text, ext, relPath, fileFolder);
+
+      if (ext === '.ptx') { this.processPTX(text, fileQuarkPath, relPath); return record; }
+      if (ext === '.metal') { this.processMetal(text, fileQuarkPath, relPath); return record; }
+      if (ext === '.m' || ext === '.mm') { this.processObjC(text, fileQuarkPath, relPath); return record; }
+      if (ext === '.py') { this.processPython(text, fileQuarkPath, relPath); return record; }
+      if (ext === '.rb') { this.processRuby(text, fileQuarkPath, relPath); return record; }
+
+      // Zig / .cu / .cuh / C++ / Java / JS / TS
+      this.processCStyle(text, lines, ext, fileQuarkPath, relPath);
+      return record;
+    } finally {
+      this._currentFileRecord = null;
+    }
   }
 
   // Materialize a linked binary. Layout mirrors what the file itself is made of:
@@ -1560,8 +2489,19 @@ class QuarkFolderEngine {
       mkdirSync(path.join(symQuarkPath, `type__${safeName(sym.type)}`));
 
       const role = sym.section === 'UNDEF' ? 'external_dependency' : guessRole(sym.name);
-      this.registerMirror(sym.type.toLowerCase(), role, relPath,
-        path.relative(this.quarkDir, symQuarkPath));
+      const quarkRelPath = path.relative(this.quarkDir, symQuarkPath);
+      this.registerMirror(sym.type.toLowerCase(), role, relPath, quarkRelPath);
+      this.recordSymbol({
+        file: relPath,
+        startLine: null,
+        endLine: null,
+        kind: sym.type.toLowerCase(),
+        container: sym.section,
+        name: sym.name,
+        role,
+        quarkRelPath,
+        rawCalls: [],
+      });
 
       if (sym.type === 'FUNC') functions++;
       if (sym.section === 'UNDEF') undefined_++;
@@ -1571,15 +2511,7 @@ class QuarkFolderEngine {
   }
 
   processPython(text, fileQuarkPath, relPath) {
-    let pyVer = 'unknown';
-    try {
-      pyVer = execSync('python3 --version', { encoding: 'utf8' }).trim();
-    } catch {
-      try {
-        pyVer = execSync('python --version', { encoding: 'utf8' }).trim();
-      } catch {}
-    }
-    const verClean = pyVer.replace(/[^0-9.]/g, '').replace(/\./g, '_');
+    const verClean = this.getPythonVersionTag();
     if (verClean) {
       mkdirSync(path.join(fileQuarkPath, `python_version__${verClean}`));
     }
@@ -1588,24 +2520,82 @@ class QuarkFolderEngine {
     const parser = new PythonIndentParser(lines);
     const nodes = parser.parse();
 
-    emitBlockList(nodes, fileQuarkPath);
+    emitBlockList(nodes, fileQuarkPath, { depth: this.depth, insideFn: false });
 
-    const registerMirrorsRecursively = (n) => {
-      if (n.kind === 'class') {
-        this.registerMirror('class', 'type', relPath, path.relative(this.quarkDir, path.join(fileQuarkPath, `class__${safeName(n.name)}`)));
-      } else if (n.kind === 'fn') {
-        const role = guessRole(n.name);
-        this.registerMirror('fn', role, relPath, path.relative(this.quarkDir, path.join(fileQuarkPath, `fn__${safeName(n.name)}`)));
-      }
-      if (n.body) {
-        for (const child of n.body) registerMirrorsRecursively(child);
+    const stripPyBody = (startLine, endLine) => {
+      if (startLine == null || endLine == null || endLine <= startLine) return '';
+      return lines.slice(startLine, endLine)
+        .map((l) => l.replace(/#.*$/, '').replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/'(?:[^'\\]|\\.)*'/g, "''"))
+        .join('\n');
+    };
+
+    const registerMirrorsRecursively = (list, parentPath, scopeName, insideFn) => {
+      for (const n of list) {
+        const isScope = n.kind === 'class' || n.kind === 'fn';
+        if (n.kind === 'class') {
+          const dir = path.join(parentPath, `class__${safeName(n.name)}`);
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          this.registerMirror('class', 'type', relPath, quarkRelPath);
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: 'class',
+            container: scopeName,
+            name: n.name,
+            role: 'type',
+            quarkRelPath,
+            rawCalls: [],
+          });
+          if (n.body && n.body.length) {
+            registerMirrorsRecursively(n.body, dir, n.name, false);
+          }
+        } else if (n.kind === 'fn') {
+          const dir = path.join(parentPath, `fn__${safeName(n.name)}`);
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          const role = this.roleFor(n.name, scopeName, relPath);
+          this.registerMirror('fn', role, relPath, quarkRelPath);
+          const rawCalls = extractCallsFromCode(stripPyBody(n.startLine, n.endLine), n.name, '.py');
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: 'fn',
+            container: scopeName,
+            name: n.name,
+            role,
+            quarkRelPath,
+            rawCalls,
+          });
+          if (n.body && n.body.length) {
+            registerMirrorsRecursively(n.body, dir, scopeName, true);
+          }
+        } else if (n.kind === 'var' && !insideFn) {
+          const dir = path.join(parentPath, `var__${safeName(n.name)}`);
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: 'var',
+            container: scopeName,
+            name: n.name,
+            role: 'state',
+            quarkRelPath,
+            rawCalls: [],
+          });
+        } else if (n.body && n.body.length) {
+          const nextParent = this.depth === 'stmt' ? path.join(parentPath, `stmt_${list.indexOf(n)}__${n.kind}`, 'body') : parentPath;
+          registerMirrorsRecursively(n.body, nextParent, scopeName, insideFn);
+        }
       }
     };
-    for (const n of nodes) registerMirrorsRecursively(n);
+    registerMirrorsRecursively(nodes, fileQuarkPath, '', false);
   }
 
   processRuby(text, fileQuarkPath, relPath) {
-    const nodes = new RubyEndParser(text.split('\n')).parse();
+    const rawLines = text.split('\n');
+    const nodes = new RubyEndParser(rawLines).parse();
 
     // A bare call is only a DSL macro where it sits in a class/module body —
     // the same line inside a method is an ordinary call. Reclassify with that
@@ -1631,54 +2621,314 @@ class QuarkFolderEngine {
     };
     markMacros(nodes, false);
 
-    emitBlockList(nodes, fileQuarkPath);
+    emitBlockList(nodes, fileQuarkPath, { depth: this.depth, insideFn: false });
+
+    const cleanRubyLines = stripRubyNonCodeSpans(text).split('\n').map(stripRubyInline);
+    const stripRubyBody = (startLine, endLine) => {
+      if (startLine == null || endLine == null || endLine <= startLine) return '';
+      return cleanRubyLines.slice(startLine, endLine).join('\n');
+    };
 
     // A Ruby method name rarely carries its own role — `index`, `call` and
     // `perform` say nothing. The enclosing class does (`PostsController`,
     // `BriefDeliveryJob`), and failing that the path does (`app/workers/…`).
     // Ask each in turn instead of filing every method under 'general'.
-    const roleFor = (...candidates) => {
-      for (const c of candidates) {
-        if (!c) continue;
-        const role = guessRole(c);
-        if (role !== 'general') return role;
-      }
-      return 'general';
-    };
-
-    const registerRecursively = (list, parentPath, scopeName) => {
-      for (const n of list) {
+    const registerRecursively = (list, parentPath, scopeName, insideFn) => {
+      for (let idx = 0; idx < list.length; idx++) {
+        const n = list[idx];
         let dir = null;
         if (n.kind === 'class' || n.kind === 'module') {
           dir = path.join(parentPath, `${n.kind}__${safeName(n.name)}`);
-          this.registerMirror(n.kind, 'type', relPath, path.relative(this.quarkDir, dir));
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          this.registerMirror(n.kind, 'type', relPath, quarkRelPath);
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: n.kind,
+            container: scopeName,
+            name: n.name,
+            role: 'type',
+            quarkRelPath,
+            rawCalls: [],
+          });
         } else if (n.kind === 'fn') {
           dir = path.join(parentPath, `fn__${safeName(n.name)}`);
-          this.registerMirror('fn', roleFor(n.name, scopeName, relPath), relPath, path.relative(this.quarkDir, dir));
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          const role = this.roleFor(n.name, scopeName, relPath);
+          this.registerMirror('fn', role, relPath, quarkRelPath);
+          const rawCalls = extractCallsFromCode(stripRubyBody(n.startLine, n.endLine), n.name, '.rb');
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: 'fn',
+            container: scopeName,
+            name: n.name,
+            role,
+            quarkRelPath,
+            rawCalls,
+          });
+        } else if (n.kind === 'var' && !insideFn) {
+          dir = path.join(parentPath, `var__${safeName(n.name)}`);
+          const quarkRelPath = path.relative(this.quarkDir, dir);
+          this.recordSymbol({
+            file: relPath,
+            startLine: n.startLine,
+            endLine: n.endLine,
+            kind: 'var',
+            container: scopeName,
+            name: n.name,
+            role: 'state',
+            quarkRelPath,
+            rawCalls: [],
+          });
         }
-        if (dir && n.body.length) {
+        if (n.body.length) {
           const isScope = n.kind === 'class' || n.kind === 'module';
-          registerRecursively(n.body, dir, isScope ? n.name : scopeName);
+          const nextParent = dir || (this.depth === 'stmt' ? path.join(parentPath, `stmt_${idx}__${n.kind}`, 'body') : parentPath);
+          registerRecursively(n.body, nextParent, isScope ? n.name : scopeName, insideFn || n.kind === 'fn');
         }
       }
     };
-    registerRecursively(nodes, fileQuarkPath, '');
+    registerRecursively(nodes, fileQuarkPath, '', false);
   }
 
-  // ─── Zig / CUDA C++ (.cu/.cuh) ───
-  processCStyle(text, lines, ext, fileQuarkPath, relPath) {
+  findBodyBounds(cleanBody, isArrow = false) {
+    const close = cleanBody.lastIndexOf('}');
+    if (isArrow) {
+      let pDepth = 0;
+      let arrowIdx = -1;
+      for (let k = 0; k < cleanBody.length - 1; k++) {
+        const ch = cleanBody[k];
+        if (ch === '(' || ch === '[' || ch === '{') pDepth++;
+        else if (ch === ')' || ch === ']' || ch === '}') pDepth--;
+        else if (pDepth === 0 && ch === '=' && cleanBody[k + 1] === '>') {
+          arrowIdx = k;
+          break;
+        }
+      }
+      if (arrowIdx >= 0) {
+        const afterArrow = cleanBody.slice(arrowIdx + 2);
+        const wsLen = afterArrow.length - afterArrow.trimStart().length;
+        const bodyStartIdx = arrowIdx + 2 + wsLen;
+        if (cleanBody[bodyStartIdx] === '{' && close > bodyStartIdx) {
+          return { open: bodyStartIdx, close, hasBraces: true };
+        }
+        return { open: arrowIdx + 2, close: cleanBody.length, hasBraces: false };
+      }
+    }
+    if (close < 0) return null;
+    let d = 0;
+    for (let k = close; k >= 0; k--) {
+      const ch = cleanBody[k];
+      if (ch === '}') d++;
+      else if (ch === '{') {
+        d--;
+        if (d === 0) return { open: k, close, hasBraces: true };
+      }
+    }
+    return null;
+  }
+
+  // ─── Zig / CUDA C++ (.cu/.cuh) / C++ / Java / C# / JS / TS ───
+  processCStyle(text, lines, ext, fileQuarkPath, relPath, opts = {}) {
+    const {
+      lineOffset = 0,
+      inContainer = false,
+      containerName = '',
+      onlyNamedFunctions = false,
+    } = opts;
+    const isJs = JS_FAMILY_EXTENSIONS.has(ext);
+    const isCs = ext === '.cs';
+    const cleanText = stripCStyleCode(text, { isJs, isCs });
+    const cleanLines = cleanText.split('\n');
+
     let cur = null;
     let depth = 0;
+    let curParenDepth = 0;
     let openedOnce = false;
     let symStart = 0;
     let pendingAnnotations = [];
+    let topBraceDepth = 0;
+    let topParenDepth = 0;
+    const seenFolderCounts = new Map();
+
+    const advanceLineDelimiters = (ln, startParenDepth, bodyParenBase = 0) => {
+      let pDepth = startParenDepth;
+      let openers = 0;
+      let closers = 0;
+      for (let k = 0; k < ln.length; k++) {
+        const ch = ln[k];
+        if (ch === '(') pDepth++;
+        else if (ch === ')') pDepth = Math.max(0, pDepth - 1);
+        else if (pDepth === bodyParenBase && ch === '{') openers++;
+        else if (pDepth === bodyParenBase && ch === '}') closers++;
+      }
+      return { openers, closers, endParenDepth: pDepth };
+    };
+
+    const isJsMethodHeader = (startIdx, nameStartCol) => {
+      let pDepth = 0;
+      let seenParen = false;
+      for (let li = startIdx; li < Math.min(cleanLines.length, startIdx + 20); li++) {
+        const ln = cleanLines[li];
+        const startCol = li === startIdx ? nameStartCol : 0;
+        for (let ci = startCol; ci < ln.length; ci++) {
+          const ch = ln[ci];
+          if (!seenParen) {
+            if (ch === '(') { seenParen = true; pDepth = 1; }
+            else if (ch === '=' || ch === ';') return false;
+          } else if (pDepth > 0) {
+            if (ch === '(') pDepth++;
+            else if (ch === ')') pDepth--;
+          } else {
+            if (ch === '{') return true;
+            if (ch === ';' || ch === '=') return false;
+          }
+        }
+      }
+      return false;
+    };
+
+    const CS_NON_TYPE_WORDS = new Set([
+      'return', 'throw', 'await', 'yield', 'new', 'var', 'case', 'in', 'is', 'as',
+      'if', 'else', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock',
+      'fixed', 'checked', 'unchecked', 'sizeof', 'typeof', 'nameof', 'default',
+      'delegate', 'do', 'try', 'finally', 'goto',
+    ]);
+
+    const checkCsMethodTerminator = (startIdx, openParenCol) => {
+      let pDepth = 0;
+      let seenParen = false;
+      let inConstraintOrBase = false;
+      for (let li = startIdx; li < Math.min(cleanLines.length, startIdx + 30); li++) {
+        const ln = cleanLines[li];
+        let ci = li === startIdx ? openParenCol : 0;
+        for (; ci < ln.length; ci++) {
+          const ch = ln[ci];
+          if (!seenParen) {
+            if (ch === '(') { seenParen = true; pDepth = 1; }
+          } else if (pDepth > 0) {
+            if (ch === '(') pDepth++;
+            else if (ch === ')') pDepth--;
+          } else {
+            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+            if (ch === '=' && ln[ci + 1] === '>') return 'expr';
+            if (ch === '{') return 'block';
+            if (ch === ';') return 'decl';
+            if (ch === ':') { inConstraintOrBase = true; continue; }
+            if (inConstraintOrBase) {
+              if (ch === '(') pDepth = 1;
+              continue;
+            }
+            if (/^where\b/.test(ln.slice(ci))) {
+              inConstraintOrBase = true;
+              ci += 4;
+              continue;
+            }
+            return null;
+          }
+        }
+      }
+      return null;
+    };
+
+    const matchCSharpMethod = (lineIdx, ln) => {
+      const masked = blankGenerics(ln);
+      let offset = 0;
+      while (offset < masked.length && (masked[offset] === ' ' || masked[offset] === '\t')) offset++;
+      let hasModifiers = false;
+      while (true) {
+        const modMatch = masked.slice(offset).match(CS_METHOD_MODIFIER_RE);
+        if (!modMatch) break;
+        offset += modMatch[0].length;
+        hasModifiers = true;
+      }
+      while (offset < masked.length && (masked[offset] === ' ' || masked[offset] === '\t')) offset++;
+      if (offset >= masked.length) return null;
+
+      // Handle bare value-tuple return types: `(string A, int B) MethodName(...)`
+      if (masked[offset] === '(') {
+        let p = 0;
+        let tupleEnd = -1;
+        for (let k = offset; k < masked.length; k++) {
+          if (masked[k] === '(') p++;
+          else if (masked[k] === ')') {
+            p--;
+            if (p === 0) { tupleEnd = k; break; }
+          }
+        }
+        if (tupleEnd < 0) return null;
+        const parenIdx = masked.indexOf('(', tupleEnd + 1);
+        if (parenIdx < 0) return null;
+        const rawPrefix = ln.slice(0, parenIdx);
+        if (rawPrefix.includes('=') || rawPrefix.includes(';')) return null;
+        const rawName = masked.slice(tupleEnd + 1, parenIdx).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(rawName)) return null;
+        const shortName = rawName.includes('.') ? rawName.split('.').pop() : rawName;
+        if (CS_NON_TYPE_WORDS.has(shortName)) return null;
+        const bodyKind = checkCsMethodTerminator(lineIdx, parenIdx);
+        if (!bodyKind) return null;
+        if (bodyKind === 'decl' && !inContainer && !hasModifiers) return null;
+        const role = relPath.toLowerCase().endsWith('.cshtml.cs')
+          ? this.roleFor(relPath, shortName, containerName)
+          : this.roleFor(shortName, containerName, relPath);
+        return { name: rawName, kind: 'fn', role, bodyKind };
+      }
+
+      const parenIdx = masked.indexOf('(', offset);
+      if (parenIdx < 0) return null;
+      const rawPrefix = ln.slice(0, parenIdx);
+      if (rawPrefix.includes('=') || rawPrefix.includes(';')) return null;
+      const beforeParen = masked.slice(offset, parenIdx).trim();
+      if (!beforeParen) return null;
+
+      // Constructor: matches enclosing type name
+      if (inContainer && containerName && beforeParen === containerName) {
+        const bodyKind = checkCsMethodTerminator(lineIdx, parenIdx);
+        if (bodyKind === 'block' || bodyKind === 'expr') {
+          const role = relPath.toLowerCase().endsWith('.cshtml.cs')
+            ? this.roleFor(relPath, containerName)
+            : this.roleFor(containerName, relPath);
+          return { name: containerName, kind: 'fn', role, bodyKind };
+        }
+        return null;
+      }
+
+      // Regular / explicit-interface / local method: <ReturnType> <MethodName>(...)
+      const mm = beforeParen.match(/^(.+?)\s+([A-Za-z_][A-Za-z0-9_.]*)$/);
+      if (!mm) return null;
+      const retPart = mm[1].trim();
+      const rawName = mm[2].trim();
+      const shortName = rawName.includes('.') ? rawName.split('.').pop() : rawName;
+      if (CS_NON_TYPE_WORDS.has(shortName)) return null;
+      const retLastWord = (retPart.match(/([A-Za-z_][A-Za-z0-9_]*)\s*[\[\]?]*$/) || [])[1];
+      if (!retLastWord || CS_NON_TYPE_WORDS.has(retLastWord)) return null;
+      if (/[();=,]/.test(retPart)) return null;
+
+      const bodyKind = checkCsMethodTerminator(lineIdx, parenIdx);
+      if (!bodyKind) return null;
+      if (bodyKind === 'decl' && !inContainer && !hasModifiers) return null;
+      const role = relPath.toLowerCase().endsWith('.cshtml.cs')
+        ? this.roleFor(relPath, shortName, containerName)
+        : this.roleFor(shortName, containerName, relPath);
+      return { name: rawName, kind: 'fn', role, bodyKind };
+    };
 
     const finishSymbol = (endLine) => {
       if (!cur) return;
       const body = lines.slice(symStart, endLine).join('\n');
-      const symFolderName = `${cur.kind}__${safeName(cur.name)}`;
+      const cleanBody = cleanLines.slice(symStart, endLine).join('\n');
+      const startLineNum = lineOffset + symStart + 1;
+      const endLineNum = lineOffset + Math.max(symStart + 1, endLine);
+      const baseFolder = `${cur.kind}__${safeName(cur.name)}`;
+      const nth = (seenFolderCounts.get(baseFolder) || 0) + 1;
+      seenFolderCounts.set(baseFolder, nth);
+      const symFolderName = nth === 1 ? baseFolder : `${baseFolder}__${nth}`;
       const symQuarkPath = path.join(fileQuarkPath, symFolderName);
       mkdirSync(symQuarkPath);
+      mkdirSync(path.join(symQuarkPath, `loc__L${startLineNum}-${endLineNum}`));
 
       if (cur.annotations && cur.annotations.length > 0) {
         for (const ann of cur.annotations) {
@@ -1700,152 +2950,283 @@ class QuarkFolderEngine {
         }
       }
 
+      const quarkRelPath = path.relative(this.quarkDir, symQuarkPath);
+      let rawCalls = [];
+
       if (cur.kind === 'struct' || cur.kind === 'union' || cur.kind === 'enum' ||
           cur.kind === 'class' || cur.kind === 'namespace' || cur.kind === 'interface' || cur.kind === 'record') {
-        const bodyOpen = body.indexOf('{');
-        const bodyClose = body.lastIndexOf('}');
-        if (bodyOpen >= 0 && bodyClose > bodyOpen) {
-          const inner = body.substring(bodyOpen + 1, bodyClose);
-          let fields = [];
+        const bounds = this.findBodyBounds(cleanBody, false);
+        const headerPart = bounds ? body.substring(0, bounds.open) : body;
+        const primaryFields = isCs && (cur.kind === 'record' || cur.kind === 'class' || cur.kind === 'struct')
+          ? parseCSharpPrimaryConstructorParams(headerPart, cur.name)
+          : [];
+        let bodyFields = [];
+        if (bounds && bounds.close > bounds.open) {
+          const inner = body.substring(bounds.open + 1, bounds.close);
           if (ext === '.java') {
-            fields = parseJavaFields(inner);
-          } else if (JS_FAMILY_EXTENSIONS.has(ext)) {
-            fields = parseJSFields(inner);
+            bodyFields = parseJavaFields(inner);
+          } else if (isCs) {
+            bodyFields = parseCSharpFields(inner);
+          } else if (isJs) {
+            bodyFields = parseJSFields(inner);
           } else {
-            fields = parseZigStructFields(inner);
+            bodyFields = parseZigStructFields(inner);
           }
-          for (const f of fields) {
-            const fDir = path.join(symQuarkPath, `field__${safeName(f.name)}`);
-            mkdirSync(fDir);
-            if (f.type) mkdirSync(path.join(fDir, `type__${safeName(f.type).substring(0, 60)}`));
-            if (f.default) mkdirSync(path.join(fDir, `default__${safeLiteralName(f.default, f.name).substring(0, 60)}`));
-            else mkdirSync(path.join(fDir, `default__missing__uninit_hazard`));
-          }
-          // RECURSE into the container body
-          if (/(?:^|\n)\s*(?:pub\s+)?(?:export\s+|extern\s+(?:\"[^\"]*\"\s+)?|noinline\s+|inline\s+)?fn\s+[a-zA-Z0-9_]+\s*\(|(?:^|\n)\s*(?:pub\s+)?const\s+[a-zA-Z0-9_]+\s*=\s*(?:extern\s+|packed\s+)?(?:struct|union|enum)|(?:^|\n)\s*(?:template\s*<[^>]*>\s*)?(?:class|struct)\s+[a-zA-Z_]|\b(?:class|interface|enum|record)\s+[a-zA-Z0-9_]+|\b[a-zA-Z0-9_]+\s+[a-zA-Z0-9_]+\s*\([^;]*\{|\b(?:function)\b|=>/.test(inner)) {
+        }
+        const seenFieldNames = new Set();
+        for (const f of [...primaryFields, ...bodyFields]) {
+          if (seenFieldNames.has(f.name)) continue;
+          seenFieldNames.add(f.name);
+          const fDir = path.join(symQuarkPath, `field__${safeName(f.name)}`);
+          mkdirSync(fDir);
+          if (f.type) mkdirSync(path.join(fDir, `type__${safeName(f.type).substring(0, 60)}`));
+          if (f.default) mkdirSync(path.join(fDir, `default__${safeLiteralName(f.default, f.name).substring(0, 60)}`));
+          else mkdirSync(path.join(fDir, `default__missing__uninit_hazard`));
+        }
+        if (bounds && bounds.close > bounds.open) {
+          const inner = body.substring(bounds.open + 1, bounds.close);
+          if (inner.trim().length > 0) {
+            const newlinesBeforeOpen = body.slice(0, bounds.open + 1).split('\n').length - 1;
+            const childLineOffset = lineOffset + symStart + newlinesBeforeOpen;
             const innerLines = inner.split('\n');
-            this.processCStyle(inner, innerLines, ext, symQuarkPath, relPath);
+            this.processCStyle(inner, innerLines, ext, symQuarkPath, relPath, {
+              lineOffset: childLineOffset,
+              inContainer: cur.kind !== 'namespace',
+              containerName: cur.kind === 'namespace' ? '' : cur.name,
+              onlyNamedFunctions: false,
+            });
           }
         }
-      } else if (cur.kind === 'fn' && (ext === '.zig' || ext === '.java')) {
-        const open = body.indexOf('{');
-        const close = body.lastIndexOf('}');
-        if (open >= 0 && close > open) {
-          const inner = body.substring(open + 1, close);
-          const parser = new CStyleStmtParser(inner, ext === '.zig' ? 'zig' : 'msl');
-          const stmts = [];
-          while (!parser.eof()) {
-            parser.skipWsComments();
-            if (parser.eof()) break;
-            const before = parser.p;
-            const s = parser.parseStmt();
-            if (s) stmts.push(s);
-            else if (parser.p === before) parser.p++;
+      } else if (cur.kind !== 'var' && cur.kind !== 'type_alias') {
+        if (cur.bodyKind !== 'decl') {
+          const isExprBody = Boolean(cur.isArrow || cur.bodyKind === 'expr');
+          const bounds = this.findBodyBounds(cleanBody, isExprBody);
+          const inner = bounds
+            ? (bounds.hasBraces ? body.substring(bounds.open + 1, bounds.close) : body.substring(bounds.open))
+            : '';
+          const cleanInner = bounds
+            ? (bounds.hasBraces ? cleanBody.substring(bounds.open + 1, bounds.close) : cleanBody.substring(bounds.open))
+            : '';
+
+          rawCalls = extractCallsFromCode(cleanInner, cur.name, ext);
+
+          if (isJs && !onlyNamedFunctions && cleanInner && /\bfunction\s*\*?\s*[A-Za-z_$]/.test(cleanInner)) {
+            const newlinesBeforeOpen = bounds ? body.slice(0, bounds.open + (bounds.hasBraces ? 1 : 0)).split('\n').length - 1 : 0;
+            const childLineOffset = lineOffset + symStart + newlinesBeforeOpen;
+            this.processCStyle(inner, inner.split('\n'), ext, symQuarkPath, relPath, {
+              lineOffset: childLineOffset,
+              inContainer: false,
+              containerName,
+              onlyNamedFunctions: true,
+            });
           }
-          emitStmtList(stmts, symQuarkPath);
+
+          if (this.depth === 'stmt') {
+            if (cur.kind === 'fn' && (ext === '.zig' || ext === '.java' || isCs)) {
+              if (inner) {
+                const parser = new CStyleStmtParser(inner, ext === '.zig' ? 'zig' : 'msl');
+                const stmts = [];
+                while (!parser.eof()) {
+                  parser.skipWsComments();
+                  if (parser.eof()) break;
+                  const before = parser.p;
+                  const s = parser.parseStmt();
+                  if (s) stmts.push(s);
+                  else if (parser.p === before) parser.p++;
+                }
+                emitStmtList(stmts, symQuarkPath);
+              }
+            } else if (inner) {
+              this.quarkifyBodyFlat(inner, symQuarkPath, isJs);
+            }
+          }
         }
-      } else {
-        this.quarkifyBodyFlat(body, symQuarkPath);
       }
 
-      this.registerMirror(cur.kind, cur.role, relPath, path.relative(this.quarkDir, symQuarkPath));
+      this.registerMirror(cur.kind, cur.role, relPath, quarkRelPath);
+      this.recordSymbol({
+        file: relPath,
+        startLine: startLineNum,
+        endLine: endLineNum,
+        kind: cur.kind,
+        container: containerName,
+        name: cur.name,
+        role: cur.role,
+        quarkRelPath,
+        rawCalls,
+      });
       cur = null;
+      curParenDepth = 0;
     };
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const stripped = line.replace(/"(?:[^"\\]|\\.)*"/g, '').replace(/\/\/.*/g, '');
-      const openers = (stripped.match(/\{/g) || []).length;
-      const closers = (stripped.match(/\}/g) || []).length;
+      const cleanLine = cleanLines[i];
       if (ext === '.java' && !cur) {
         const annM = line.match(/^\s*@([a-zA-Z0-9_]+)(?:\((.*)\))?/);
         if (annM) {
           pendingAnnotations.push({ name: annM[1], args: annM[2] || '' });
         }
       }
+      if (isCs && !cur && topBraceDepth === 0 && topParenDepth === 0) {
+        const cleanTrim = cleanLine.trim();
+        if (cleanTrim.startsWith('[') && cleanTrim.endsWith(']')) {
+          const annM = line.match(/^\s*\[(?:[a-z]+\s*:\s*)?([A-Za-z_][A-Za-z0-9_.]*)(?:\((.*)\))?\]/);
+          if (annM) {
+            pendingAnnotations.push({ name: annM[1], args: annM[2] || '' });
+          }
+          continue;
+        }
+      }
       if (!cur) {
+        if ((isJs || isCs) && !onlyNamedFunctions && (topBraceDepth > 0 || topParenDepth > 0)) {
+          const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, topParenDepth);
+          topParenDepth = endParenDepth;
+          topBraceDepth = Math.max(0, topBraceDepth + openers - closers);
+          continue;
+        }
         let m, name, kind, role;
+        let isArrow = false;
+        let isTypeAlias = false;
+        let bodyKind = null;
+        let bodyParenBase = 0;
         if (ext === '.zig') {
-          if ((m = line.match(/^\s*(?:pub\s+)?(?:export\s+|extern\s+(?:\"[^\"]*\"\s+)?|noinline\s+|inline\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(/))) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*(?:extern\s+|packed\s+)?struct/))) {
+          if ((m = cleanLine.match(/^\s*(?:pub\s+)?(?:export\s+|extern\s+(?:"[^"]*"\s+)?|noinline\s+|inline\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(/))) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*(?:extern\s+|packed\s+)?struct/))) {
             name = m[1]; kind = 'struct'; role = 'type';
-          } else if ((m = line.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*(?:extern\s+|packed\s+)?union/))) {
+          } else if ((m = cleanLine.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*(?:extern\s+|packed\s+)?union/))) {
             name = m[1]; kind = 'union'; role = 'type';
-          } else if ((m = line.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*enum/))) {
+          } else if ((m = cleanLine.match(/^\s*(?:pub\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*enum/))) {
             name = m[1]; kind = 'enum'; role = 'type';
-          } else if ((m = line.match(/^(?:pub\s+)?var\s+([a-zA-Z0-9_]+)\s*:/))) {
+          } else if ((m = cleanLine.match(/^(?:pub\s+)?var\s+([a-zA-Z0-9_]+)\s*:/))) {
             name = m[1]; kind = 'var'; role = 'state';
           }
         } else if (ext === '.cu' || ext === '.cuh') {
-          if ((m = line.match(/__global__\s+\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\(/))) {
-            name = m[1]; kind = 'kernel'; role = guessRole(name);
-          } else if ((m = line.match(/__device__\s+\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\(/))) {
-            name = m[1]; kind = 'device_fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:static\s+|inline\s+|extern\s+(?:"C"\s+)?)*\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\([^;]*$/)) && !line.includes('=') && !line.match(/\breturn\b/)) {
-            name = m[1]; kind = 'host_fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*struct\s+([a-zA-Z0-9_]+)\s*\{/))) {
+          if ((m = cleanLine.match(/__global__\s+\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\(/))) {
+            name = m[1]; kind = 'kernel'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/__device__\s+\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\(/))) {
+            name = m[1]; kind = 'device_fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:static\s+|inline\s+|extern\s+(?:"C"\s+)?)*\w[\w\s\*&<>,]*?\s+([a-zA-Z0-9_]+)\s*\([^;]*$/)) && !cleanLine.includes('=') && !cleanLine.match(/\breturn\b/)) {
+            name = m[1]; kind = 'host_fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*struct\s+([a-zA-Z0-9_]+)\s*\{/))) {
             name = m[1]; kind = 'struct'; role = 'type';
           }
         } else if (ext === '.cpp' || ext === '.cc' || ext === '.cxx' || ext === '.h' || ext === '.hpp') {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.length === 0) {
-          } else if ((m = line.match(/([a-zA-Z_][a-zA-Z0-9_]*)::([a-zA-Z_~][a-zA-Z0-9_]*)\s*\([^;]*$/)) && !line.match(/^\s*\/\//) && !line.match(/\breturn\b/) && line.indexOf('=') === -1) {
-            name = `${m[1]}__${m[2]}`; kind = 'method'; role = guessRole(m[2]);
-          } else if ((m = line.match(/^\s*(?:static\s+|inline\s+|virtual\s+|constexpr\s+|extern\s+(?:"C"\s+)?|template\s*<[^>]*>\s*)*[\w:<>,\s\*&]+?\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;]*$/)) && !line.includes('=') && !line.match(/\breturn\b/) && !line.match(/^\s*(?:if|while|for|switch|return)\b/)) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct)\s+(?:[A-Z_]+\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^{]*)?\s*\{/))) {
-            name = m[1]; kind = (line.includes('class ') ? 'class' : 'struct'); role = 'type';
-          } else if ((m = line.match(/^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^{]*)?\s*\{/))) {
+          const trimmed = cleanLine.trim();
+          if (trimmed.startsWith('#') || trimmed.length === 0) {
+          } else if ((m = cleanLine.match(/([a-zA-Z_][a-zA-Z0-9_]*)::([a-zA-Z_~][a-zA-Z0-9_]*)\s*\([^;]*$/)) && !cleanLine.match(/\breturn\b/) && cleanLine.indexOf('=') === -1) {
+            name = `${m[1]}__${m[2]}`; kind = 'method'; role = this.roleFor(m[2], m[1], relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:static\s+|inline\s+|virtual\s+|constexpr\s+|extern\s+(?:"C"\s+)?|template\s*<[^>]*>\s*)*[\w:<>,\s\*&]+?\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;]*$/)) && !cleanLine.includes('=') && !cleanLine.match(/\breturn\b/) && !cleanLine.match(/^\s*(?:if|while|for|switch|return)\b/)) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct)\s+(?:[A-Z_]+\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^{]*)?\s*\{/))) {
+            name = m[1]; kind = (cleanLine.includes('class ') ? 'class' : 'struct'); role = 'type';
+          } else if ((m = cleanLine.match(/^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^{]*)?\s*\{/))) {
             name = m[1]; kind = 'enum'; role = 'type';
-          } else if ((m = line.match(/^\s*namespace\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\{/))) {
+          } else if ((m = cleanLine.match(/^\s*namespace\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\{/))) {
             name = m[1]; kind = 'namespace'; role = 'namespace';
           }
         } else if (ext === '.java') {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.length === 0 || trimmed.startsWith('package ') || trimmed.startsWith('import ')) {
-          } else if ((m = line.match(/^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|static\s+|final\s+|sealed\s+|non-sealed\s+)*(class|interface|enum|record)\s+([a-zA-Z0-9_]+)/))) {
+          const trimmed = cleanLine.trim();
+          if (trimmed.length === 0 || trimmed.startsWith('package ') || trimmed.startsWith('import ')) {
+          } else if ((m = cleanLine.match(/^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|static\s+|final\s+|sealed\s+|non-sealed\s+)*(class|interface|enum|record)\s+([a-zA-Z0-9_]+)/))) {
             name = m[2]; kind = m[1]; role = 'type';
-          } else if ((m = line.match(/^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|synchronized\s+|abstract\s+|default\s+|native\s+|<[^>]+>\s*)*[a-zA-Z0-9_<>\[\]@\.]+\s+([a-zA-Z0-9_]+)\s*\([^;]*$/)) && !line.includes('=') && !line.match(/\breturn\b/) && !line.match(/^\s*(?:if|while|for|switch|return)\b/)) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|transient\s+|volatile\s+)*[a-zA-Z0-9_<>\[\]]+\s+([a-zA-Z0-9_]+)\s*(?:=|;)/))) {
+          } else if ((m = cleanLine.match(/^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|synchronized\s+|abstract\s+|default\s+|native\s+|<[^>]+>\s*)*[a-zA-Z0-9_<>\[\]@\.]+\s+([a-zA-Z0-9_]+)\s*\([^;]*$/)) && !cleanLine.includes('=') && !cleanLine.match(/\breturn\b/) && !cleanLine.match(/^\s*(?:if|while|for|switch|return)\b/)) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|transient\s+|volatile\s+)*[a-zA-Z0-9_<>\[\]]+\s+([a-zA-Z0-9_]+)\s*(?:=|;)/))) {
             name = m[1]; kind = 'var'; role = 'state';
           }
-        } else if (JS_FAMILY_EXTENSIONS.has(ext)) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.length === 0 || trimmed.startsWith('import ') || trimmed.startsWith('export *')) {
-          } else if ((m = line.match(/^\s*(?:export\s+)?(class|interface)\s+([a-zA-Z0-9_]+)/))) {
+        } else if (isCs) {
+          const trimmed = cleanLine.trim();
+          if (trimmed.length === 0 || /^(?:global\s+)?using\b/.test(trimmed) || /^namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*;/.test(trimmed)) {
+          } else if ((m = cleanLine.match(/^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:\{|$)/))) {
+            name = m[1]; kind = 'namespace'; role = 'namespace';
+          } else if ((m = cleanLine.match(/^\s*(?:(?:public|private|internal|protected|static|sealed|abstract|partial|readonly|ref|file|new)\s+)*(?:(record)(?:\s+(?:class|struct))?|(class|interface|struct|enum))\s+([A-Za-z_][A-Za-z0-9_]*)/))) {
+            name = m[3]; kind = m[1] || m[2]; role = 'type';
+          } else {
+            const csMethod = matchCSharpMethod(i, cleanLine);
+            if (csMethod) {
+              name = csMethod.name;
+              kind = csMethod.kind;
+              role = csMethod.role;
+              bodyKind = csMethod.bodyKind;
+            }
+          }
+        } else if (isJs) {
+          const trimmed = cleanLine.trim();
+          if (onlyNamedFunctions) {
+            if ((m = cleanLine.match(/(?:^|[\s;(])(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/))) {
+              name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+            }
+          } else if (trimmed.length === 0 || trimmed.startsWith('import ') || trimmed.startsWith('export *')) {
+          } else if ((m = cleanLine.match(/^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+|declare\s+)?(class|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)/))) {
             name = m[2]; kind = m[1]; role = 'type';
-          } else if ((m = line.match(/^\s*(?:export\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_]+)\s*\(/))) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z0-9_]+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[a-zA-Z0-9_]+)\s*=>/))) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
-          } else if ((m = line.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z0-9_]+)\s*=\s*(?:async\s+)?function\b/))) {
-            name = m[1]; kind = 'fn'; role = guessRole(name);
+          } else if ((m = cleanLine.match(/^\s*(?:export\s+(?:default\s+)?)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)/))) {
+            name = m[1]; kind = 'enum'; role = 'type';
+          } else if (!inContainer && (m = cleanLine.match(/^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=/))) {
+            name = m[1]; kind = 'type_alias'; role = 'type'; isTypeAlias = true;
+          } else if ((m = cleanLine.match(/^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/))) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+          } else if ((m = cleanLine.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*((?:[A-Za-z_$][A-Za-z0-9_$.]*\s*\(\s*)*)(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=>/))) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath); isArrow = true;
+            bodyParenBase = (m[2].match(/\(/g) || []).length;
+          } else if ((m = cleanLine.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:[A-Za-z_$][A-Za-z0-9_$.]*\s*\(\s*)*)(?:async\s+)?function\b/))) {
+            name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+            bodyParenBase = (m[2].match(/\(/g) || []).length;
+          } else if (inContainer) {
+            if ((m = cleanLine.match(/^\s*(?:(?:public|private|protected|static|readonly|override|declare)\s+)*(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=>/))) {
+              name = m[1]; kind = 'fn'; role = this.roleFor(name, containerName, relPath); isArrow = true;
+            } else if ((m = cleanLine.match(/^\s*(?:(?:public|private|protected|static|readonly|override|abstract|declare|async)\s+)*(?:(?:get|set)\s+)?(?:\*\s*)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/))) {
+              const cand = m[1];
+              if (!/^(if|else|for|while|switch|catch|with|return|throw|new|delete|typeof|void|await|yield|case|default|try|finally|do|super|function|class|interface|import|export)$/.test(cand) &&
+                  isJsMethodHeader(i, m.index)) {
+                name = cand; kind = 'fn'; role = this.roleFor(name, containerName, relPath);
+              }
+            }
           }
         }
         if (name) {
-          cur = { name, kind, role };
+          cur = { name, kind, role, isArrow, isTypeAlias, bodyKind, bodyParenBase };
           cur.annotations = pendingAnnotations;
           pendingAnnotations = [];
           symStart = i;
+          const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, 0, bodyParenBase);
+          curParenDepth = endParenDepth;
           depth = openers - closers;
           openedOnce = openers > 0;
-          if (cur.kind === 'var' && line.includes(';')) finishSymbol(i + 1);
+          const trimEnd = cleanLine.trimEnd();
+          if (cur.kind === 'var' && cleanLine.includes(';')) finishSymbol(i + 1);
+          else if (cur.isTypeAlias && depth <= 0 && curParenDepth === 0 && (trimEnd.endsWith(';') || (!openedOnce && trimEnd && !/[=|&,<]$/.test(trimEnd)))) finishSymbol(i + 1);
+          else if (cur.isArrow && !openedOnce && cleanLine.includes(';')) finishSymbol(i + 1);
+          else if (isCs && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
+          else if (isCs && cur.kind === 'record' && !openedOnce && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
           else if (openedOnce && depth <= 0) finishSymbol(i + 1);
+        } else if ((isJs || isCs) && !onlyNamedFunctions) {
+          const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, topParenDepth);
+          topParenDepth = endParenDepth;
+          topBraceDepth = Math.max(0, topBraceDepth + openers - closers);
         }
       } else {
+        const { openers, closers, endParenDepth } = advanceLineDelimiters(cleanLine, curParenDepth, cur.bodyParenBase || 0);
+        curParenDepth = endParenDepth;
         depth += openers - closers;
         if (openers > 0) openedOnce = true;
-        if (cur.kind === 'var' && line.includes(';')) finishSymbol(i + 1);
+        const trimEnd = cleanLine.trimEnd();
+        if (cur.kind === 'var' && cleanLine.includes(';')) finishSymbol(i + 1);
+        else if (cur.isTypeAlias && depth <= 0 && curParenDepth === 0 && (trimEnd.endsWith(';') || (!openedOnce && trimEnd && !/[=|&,<]$/.test(trimEnd)))) finishSymbol(i + 1);
+        else if (cur.isArrow && !openedOnce && cleanLine.includes(';')) finishSymbol(i + 1);
+        else if (isCs && (cur.bodyKind === 'expr' || cur.bodyKind === 'decl') && depth <= 0 && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
+        else if (isCs && cur.kind === 'record' && !openedOnce && curParenDepth === 0 && trimEnd.endsWith(';')) finishSymbol(i + 1);
         else if (openedOnce && depth <= 0) finishSymbol(i + 1);
       }
     }
     finishSymbol(lines.length);
   }
 
-  quarkifyBodyFlat(body, parentPath) {
-    const cleanBody = body.replace(/\/\/.*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  quarkifyBodyFlat(body, parentPath, isJs = false) {
+    const cleanBody = isJs
+      ? stripCStyleCode(body, { isJs: true })
+      : body.replace(/\/\/.*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
     const statements = cleanBody.split(/(;|\{|\})/);
     let stmtIndex = 0;
     for (let stmt of statements) {
@@ -1996,6 +3377,10 @@ class QuarkFolderEngine {
       const symFolderName = (kind === 'metal_kernel' ? `metal_kernel__` : kind === 'struct' ? `struct__` : `device_fn__`) + safeName(entryName);
       const symQuarkPath = path.join(fileQuarkPath, symFolderName);
       mkdirSync(symQuarkPath);
+      const startLineNum = i + 1;
+      const endLineNum = bodyEnd + 1;
+      mkdirSync(path.join(symQuarkPath, `loc__L${startLineNum}-${endLineNum}`));
+      let rawCalls = [];
 
       if (kind !== 'struct') {
         // params 파싱: () 안의 콤마 분리 (Parsing params: split by comma inside ())
@@ -2031,19 +3416,22 @@ class QuarkFolderEngine {
             }
           }
         }
-        // 본문 재귀 파싱 — MSL 은 C++ 이므로 dialect 'msl' 로 (Recursive body parsing — MSL is C++, so dialect 'msl' is used)
         const innerBody = lines.slice(bodyStart, bodyEnd).join('\n');
-        const parser = new CStyleStmtParser(innerBody, 'msl');
-        const stmts = [];
-        while (!parser.eof()) {
-          parser.skipWsComments();
-          if (parser.eof()) break;
-          const before = parser.p;
-          const s = parser.parseStmt();
-          if (s) stmts.push(s);
-          else if (parser.p === before) parser.p++;
+        rawCalls = extractCallsFromCode(stripCStyleCode(innerBody), entryName, '.metal');
+        if (this.depth === 'stmt') {
+          // 본문 재귀 파싱 — MSL 은 C++ 이므로 dialect 'msl' 로 (Recursive body parsing — MSL is C++, so dialect 'msl' is used)
+          const parser = new CStyleStmtParser(innerBody, 'msl');
+          const stmts = [];
+          while (!parser.eof()) {
+            parser.skipWsComments();
+            if (parser.eof()) break;
+            const before = parser.p;
+            const s = parser.parseStmt();
+            if (s) stmts.push(s);
+            else if (parser.p === before) parser.p++;
+          }
+          emitStmtList(stmts, symQuarkPath);
         }
-        emitStmtList(stmts, symQuarkPath);
       } else {
         // struct: 필드 파싱 (struct: parse fields)
         const innerBody = lines.slice(bodyStart, bodyEnd).join('\n');
@@ -2078,9 +3466,22 @@ class QuarkFolderEngine {
           perfBandTag = band;
         }
         this.perfEntries++;
+        if (this._currentFileRecord) this._currentFileRecord.perfEntries++;
       }
 
-      this.registerMirror(kind, role, relPath, path.relative(this.quarkDir, symQuarkPath), perfBandTag);
+      const quarkRelPath = path.relative(this.quarkDir, symQuarkPath);
+      this.registerMirror(kind, role, relPath, quarkRelPath, perfBandTag);
+      this.recordSymbol({
+        file: relPath,
+        startLine: startLineNum,
+        endLine: endLineNum,
+        kind,
+        container: '',
+        name: entryName,
+        role,
+        quarkRelPath,
+        rawCalls,
+      });
       i = bodyEnd + 1;
     }
   }
@@ -2099,7 +3500,20 @@ class QuarkFolderEngine {
         const role = guessRole(name);
         const dir = path.join(fileQuarkPath, `${kind}__${safeName(name)}`);
         mkdirSync(dir);
-        this.registerMirror(kind, role, relPath, path.relative(this.quarkDir, dir));
+        mkdirSync(path.join(dir, `loc__L${i + 1}-${i + 1}`));
+        const quarkRelPath = path.relative(this.quarkDir, dir);
+        this.registerMirror(kind, role, relPath, quarkRelPath);
+        this.recordSymbol({
+          file: relPath,
+          startLine: i + 1,
+          endLine: i + 1,
+          kind,
+          container: '',
+          name,
+          role,
+          quarkRelPath,
+          rawCalls: [],
+        });
         continue;
       }
       // method: - (RetType)name:args... { or + (RetType)...
@@ -2107,8 +3521,22 @@ class QuarkFolderEngine {
         const method = m[2].split(':')[0];
         const dir = path.join(fileQuarkPath, `objc_method__${safeName(method)}`);
         mkdirSync(dir);
+        mkdirSync(path.join(dir, `loc__L${i + 1}-${i + 1}`));
         mkdirSync(path.join(dir, `ret_type__${safeName(m[1].trim()).substring(0, 40)}`));
-        this.registerMirror('objc_method', guessRole(method), relPath, path.relative(this.quarkDir, dir));
+        const role = guessRole(method);
+        const quarkRelPath = path.relative(this.quarkDir, dir);
+        this.registerMirror('objc_method', role, relPath, quarkRelPath);
+        this.recordSymbol({
+          file: relPath,
+          startLine: i + 1,
+          endLine: i + 1,
+          kind: 'objc_method',
+          container: '',
+          name: method,
+          role,
+          quarkRelPath,
+          rawCalls: [],
+        });
         continue;
       }
     }
@@ -2157,6 +3585,9 @@ class QuarkFolderEngine {
       const symFolderName = `ptx_entry__${safeName(entryName)}`;
       const symQuarkPath = path.join(fileQuarkPath, symFolderName);
       mkdirSync(symQuarkPath);
+      const startLineNum = i + 1;
+      const endLineNum = bodyEnd + 1;
+      mkdirSync(path.join(symQuarkPath, `loc__L${startLineNum}-${endLineNum}`));
 
       for (let pi = 0; pi < params.length; pi++) {
         const p = params[pi];
@@ -2228,7 +3659,12 @@ class QuarkFolderEngine {
           const idxInBlock = blockStmtCounter[curBlock]++;
           incBlockOp(curBlock, opcode, idxInBlock);
           if (!this.byOpcodeSites[opcode]) this.byOpcodeSites[opcode] = [];
-          this.byOpcodeSites[opcode].push({ entry: entryName, block: curBlock, stmtGlobal: globalStmtIdx, stmtInBlock: idxInBlock });
+          const siteInfo = { entry: entryName, block: curBlock, stmtGlobal: globalStmtIdx, stmtInBlock: idxInBlock };
+          this.byOpcodeSites[opcode].push(siteInfo);
+          if (this._currentFileRecord) {
+            if (!this._currentFileRecord.byOpcodeSites[opcode]) this._currentFileRecord.byOpcodeSites[opcode] = [];
+            this._currentFileRecord.byOpcodeSites[opcode].push(siteInfo);
+          }
           const after = stmt.slice(opcodeRaw.length).trim();
           const args = after.split(',').map(s => s.trim()).filter(Boolean)
             .map(s => s.replace(/\[\s*([^\]]+?)\s*\]/g, 'addr_$1'));
@@ -2299,8 +3735,21 @@ class QuarkFolderEngine {
           perfBandTag = band;
         }
         this.perfEntries++;
+        if (this._currentFileRecord) this._currentFileRecord.perfEntries++;
       }
-      this.registerMirror('ptx_entry', role, relPath, path.relative(this.quarkDir, symQuarkPath), perfBandTag);
+      const quarkRelPath = path.relative(this.quarkDir, symQuarkPath);
+      this.registerMirror('ptx_entry', role, relPath, quarkRelPath, perfBandTag);
+      this.recordSymbol({
+        file: relPath,
+        startLine: startLineNum,
+        endLine: endLineNum,
+        kind: 'ptx_entry',
+        container: '',
+        name: entryName,
+        role,
+        quarkRelPath,
+        rawCalls: [],
+      });
       i = k + 1;
     }
   }
@@ -2313,52 +3762,173 @@ class QuarkFolderEngine {
     const fileKey = safeName(file);
     if (!this.mirrors.by_file[fileKey]) this.mirrors.by_file[fileKey] = [];
     this.mirrors.by_file[fileKey].push(relPath);
-    if (!this.mirrors.by_depth['depth_1']) this.mirrors.by_depth['depth_1'] = [];
-    this.mirrors.by_depth['depth_1'].push(relPath);
     if (perfBandTag) {
       const bandKey = `dram_${perfBandTag}`;
       if (!this.mirrors.by_perf_band[bandKey]) this.mirrors.by_perf_band[bandKey] = [];
       this.mirrors.by_perf_band[bandKey].push(relPath);
     }
+    if (this._currentFileRecord) {
+      this._currentFileRecord.mirrors.push({ kind, role, file, relPath, perfBandTag: perfBandTag || null });
+    }
   }
 
   buildMirrors() {
+    if (fs.existsSync(this.mirrorDir)) {
+      fs.rmSync(this.mirrorDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+    mkdirSync(this.mirrorDir);
+
     for (const [category, entries] of Object.entries(this.mirrors)) {
+      const keys = Object.keys(entries);
+      if (category === 'by_perf_band' && keys.length === 0) continue;
       const categoryDir = path.join(this.mirrorDir, category);
       mkdirSync(categoryDir);
       for (const [key, paths] of Object.entries(entries)) {
         const keyDir = path.join(categoryDir, safeName(key));
         mkdirSync(keyDir);
+        const usedNames = new Set();
         for (const relPath of paths) {
-          const entryDir = path.join(keyDir, safeName(relPath));
-          mkdirSync(entryDir);
-          this.axons.push({ quark: relPath, mirror: path.relative(this.outputDir, entryDir), category, key });
+          let linkName = safeName(relPath);
+          if (usedNames.has(linkName)) {
+            linkName = `${linkName}__${createHash('sha1').update(relPath).digest('hex').slice(0, 6)}`;
+          }
+          usedNames.add(linkName);
+          createDirSymlink(path.join(this.quarkDir, relPath), path.join(keyDir, linkName));
         }
       }
     }
   }
 
-  buildAxons() {
-    const axonIndex = {};
-    for (const axon of this.axons) {
-      const quarkKey = safeName(axon.quark);
-      if (!axonIndex[quarkKey]) axonIndex[quarkKey] = [];
-      axonIndex[quarkKey].push({ category: axon.category, key: axon.key });
+  buildCallGraph() {
+    if (fs.existsSync(this.axonDir)) {
+      fs.rmSync(this.axonDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
-    for (const [quarkKey, connections] of Object.entries(axonIndex)) {
-      const axonEntryDir = path.join(this.axonDir, quarkKey);
-      mkdirSync(axonEntryDir);
-      for (const conn of connections) mkdirSync(path.join(axonEntryDir, `${conn.category}__${safeName(conn.key)}`));
+    mkdirSync(this.axonDir);
+
+    const callables = this.symbols.filter((s) => CALLABLE_KINDS.has(s.kind));
+    const byName = new Map();
+    for (const sym of callables) {
+      if (!byName.has(sym.name)) byName.set(sym.name, []);
+      byName.get(sym.name).push(sym);
+      if (sym.file.endsWith('.rb')) {
+        const unencoded = sym.name
+          .replace(/__q$/, '?')
+          .replace(/__bang$/, '!')
+          .replace(/__eq$/, '=');
+        if (unencoded !== sym.name) {
+          if (!byName.has(unencoded)) byName.set(unencoded, []);
+          byName.get(unencoded).push(sym);
+        }
+      }
     }
-    const byOpcodeDir = path.join(this.axonDir, 'by_opcode');
-    mkdirSync(byOpcodeDir);
-    for (const [op, sites] of Object.entries(this.byOpcodeSites)) {
-      const opDir = path.join(byOpcodeDir, `opcode__${safeName(op)}__total_${sites.length}`);
-      mkdirSync(opDir);
-      const byEntry = {};
-      for (const s of sites) { if (!byEntry[s.entry]) byEntry[s.entry] = []; byEntry[s.entry].push(s); }
-      for (const [entry, entrySites] of Object.entries(byEntry)) {
-        mkdirSync(path.join(opDir, `entry__${safeName(entry)}__sites_${entrySites.length}`));
+
+    const edgeSet = new Set();
+    const edges = [];
+
+    for (const caller of callables) {
+      if (!caller.rawCalls || caller.rawCalls.length === 0) continue;
+      for (const call of caller.rawCalls) {
+        let candidates = byName.get(call.name);
+        if (!candidates && caller.file.endsWith('.rb')) {
+          candidates = byName.get(rubyMethodFolderName(call.name));
+        }
+        if (!candidates || candidates.length === 0) continue;
+
+        let filtered = candidates.filter((c) => c.quarkRelPath !== caller.quarkRelPath);
+        if (filtered.length === 0) continue;
+
+        if ((call.receiver === 'this' || call.receiver === 'self') && caller.container) {
+          const sameClass = filtered.filter((c) => c.container === caller.container);
+          if (sameClass.length > 0) filtered = sameClass;
+        } else if (call.receiver) {
+          const byContainer = filtered.filter((c) => c.container === call.receiver);
+          if (byContainer.length > 0) filtered = byContainer;
+        }
+
+        if (filtered.length > 1) {
+          const sameFile = filtered.filter((c) => c.file === caller.file);
+          if (sameFile.length === 1) filtered = sameFile;
+        }
+
+        const ambiguous = filtered.length > 1;
+        for (const callee of filtered) {
+          const edgeKey = `${caller.quarkRelPath} -> ${callee.quarkRelPath}`;
+          if (edgeSet.has(edgeKey)) continue;
+          edgeSet.add(edgeKey);
+          edges.push({ caller, callee, ambiguous });
+        }
+      }
+    }
+
+    this.callEdges = edges;
+    for (const sym of this.symbols) {
+      sym.callsCount = 0;
+      sym.calledByCount = 0;
+    }
+
+    if (edges.length > 0) {
+      const axonCallsRoot = path.join(this.axonDir, 'calls');
+      const axonCalledByRoot = path.join(this.axonDir, 'called_by');
+      mkdirSync(axonCallsRoot);
+      mkdirSync(axonCalledByRoot);
+
+      const usedNamesPerDir = new Map();
+      const uniqueLinkName = (dir, baseName, targetKey) => {
+        if (!usedNamesPerDir.has(dir)) usedNamesPerDir.set(dir, new Set());
+        const seen = usedNamesPerDir.get(dir);
+        let name = safeName(baseName);
+        if (seen.has(name)) {
+          name = `${name}__${createHash('sha1').update(targetKey).digest('hex').slice(0, 6)}`;
+        }
+        seen.add(name);
+        return name;
+      };
+
+      const labelFor = (sym) => (sym.container ? `${sym.container}.${sym.name}` : sym.name);
+
+      for (const { caller, callee, ambiguous } of edges) {
+        caller.callsCount++;
+        callee.calledByCount++;
+
+        const callerAbs = path.join(this.quarkDir, caller.quarkRelPath);
+        const calleeAbs = path.join(this.quarkDir, callee.quarkRelPath);
+
+        const calleeBase = ambiguous
+          ? `ambiguous__${callee.name}__${callee.container || callee.file}`
+          : labelFor(callee);
+        const callerBase = ambiguous
+          ? `ambiguous__${caller.name}__${caller.container || caller.file}`
+          : labelFor(caller);
+
+        const callerCallsDir = path.join(callerAbs, 'calls');
+        const callerLink = uniqueLinkName(callerCallsDir, calleeBase, callee.quarkRelPath);
+        createDirSymlink(calleeAbs, path.join(callerCallsDir, callerLink));
+
+        const calleeCalledByDir = path.join(calleeAbs, 'called_by');
+        const calleeLink = uniqueLinkName(calleeCalledByDir, callerBase, caller.quarkRelPath);
+        createDirSymlink(callerAbs, path.join(calleeCalledByDir, calleeLink));
+
+        const axonCallerDir = path.join(axonCallsRoot, safeName(caller.quarkRelPath));
+        const axonCallerLink = uniqueLinkName(axonCallerDir, calleeBase, callee.quarkRelPath);
+        createDirSymlink(calleeAbs, path.join(axonCallerDir, axonCallerLink));
+
+        const axonCalleeDir = path.join(axonCalledByRoot, safeName(callee.quarkRelPath));
+        const axonCalleeLink = uniqueLinkName(axonCalleeDir, callerBase, caller.quarkRelPath);
+        createDirSymlink(callerAbs, path.join(axonCalleeDir, axonCalleeLink));
+      }
+    }
+
+    if (Object.keys(this.byOpcodeSites).length > 0) {
+      const byOpcodeDir = path.join(this.axonDir, 'by_opcode');
+      mkdirSync(byOpcodeDir);
+      for (const [op, sites] of Object.entries(this.byOpcodeSites)) {
+        const opDir = path.join(byOpcodeDir, `opcode__${safeName(op)}__total_${sites.length}`);
+        mkdirSync(opDir);
+        const byEntry = {};
+        for (const s of sites) { if (!byEntry[s.entry]) byEntry[s.entry] = []; byEntry[s.entry].push(s); }
+        for (const [entry, entrySites] of Object.entries(byEntry)) {
+          mkdirSync(path.join(opDir, `entry__${safeName(entry)}__sites_${entrySites.length}`));
+        }
       }
     }
   }
@@ -2369,17 +3939,182 @@ class QuarkFolderEngine {
       let count = 0;
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory()) { count++; count += countDirs(path.join(dir, entry.name)); }
+        if (entry.isDirectory()) {
+          count++;
+          count += countDirs(path.join(dir, entry.name));
+        } else if (entry.isSymbolicLink()) {
+          count++;
+        }
       }
       return count;
     };
     return {
       quarkCount: countDirs(this.quarkDir),
       mirrorCount: countDirs(this.mirrorDir),
-      axonCount: this.axons.length,
+      axonCount: this.callEdges.length,
       perfEntries: this.perfEntries,
       opcodeFamilies: Object.keys(this.byOpcodeSites).length,
     };
+  }
+
+  computeConfigHash() {
+    let engineHash = QUARKIFY_VERSION;
+    try {
+      engineHash = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');
+    } catch {}
+    const payload = {
+      manifestVersion: 1,
+      quarkifyVersion: QUARKIFY_VERSION,
+      engineHash,
+      depth: this.depth,
+      roleRules: CONFIG.roleRules || null,
+      guessRole: typeof CONFIG.guessRole === 'function' ? CONFIG.guessRole.toString() : null,
+      perfData: CONFIG.perfData || {},
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  }
+
+  runWithIncremental(resolvedFiles, srcRoot, { forceFull = false } = {}) {
+    this.planFileFolders(resolvedFiles);
+    const configHash = this.computeConfigHash();
+
+    let oldManifest = null;
+    if (!forceFull && fs.existsSync(this.manifestPath) && fs.existsSync(this.quarkDir)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.manifestPath, 'utf8'));
+        if (parsed && parsed.manifestVersion === 1 && parsed.configHash === configHash && parsed.files && typeof parsed.files === 'object') {
+          oldManifest = parsed;
+        }
+      } catch {}
+    }
+
+    const incremental = Boolean(oldManifest);
+    if (!incremental) {
+      this.init();
+    } else {
+      mkdirSync(this.outputDir);
+      fs.writeFileSync(path.join(this.outputDir, OUTPUT_MARKER), 'quarkify output directory\n', 'utf-8');
+      mkdirSync(this.quarkDir);
+    }
+
+    const newFiles = {};
+    const activeFolders = new Set();
+    let cachedCount = 0;
+    let rebuiltCount = 0;
+    let removedCount = 0;
+
+    for (const rel of resolvedFiles) {
+      const abs = validateSourceFilePath(srcRoot, rel);
+      if (!fs.existsSync(abs)) {
+        console.log(`[-] 건너뜀: ${rel}`);
+        continue;
+      }
+      const rawBytes = fs.readFileSync(abs);
+      const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+      const expectedFolder = isElfFile(abs)
+        ? this.fileFolderName(rel).replace(/^file__/, 'binary__')
+        : this.fileFolderName(rel);
+      const oldEntry = incremental ? oldManifest.files[rel] : null;
+
+      if (
+        oldEntry &&
+        oldEntry.sha256 === sha256 &&
+        oldEntry.fileFolder === expectedFolder &&
+        fs.existsSync(path.join(this.quarkDir, oldEntry.fileFolder))
+      ) {
+        activeFolders.add(oldEntry.fileFolder);
+        if (!oldEntry.isBinary) {
+          this.filePaths.set(oldEntry.fileFolder, rel);
+        }
+        for (const sym of oldEntry.symbols || []) {
+          const symDir = path.join(this.quarkDir, sym.quarkRelPath);
+          for (const sub of ['calls', 'called_by']) {
+            const subPath = path.join(symDir, sub);
+            if (fs.existsSync(subPath)) fs.rmSync(subPath, { recursive: true, force: true });
+          }
+          this.symbols.push({ ...sym, callsCount: 0, calledByCount: 0 });
+        }
+        for (const m of oldEntry.mirrors || []) {
+          this.registerMirror(m.kind, m.role, m.file, m.relPath, m.perfBandTag);
+        }
+        if (oldEntry.expectedSymbols) {
+          this.expectedSymbols.push({
+            relPath: oldEntry.expectedSymbols.relPath,
+            fileFolderName: oldEntry.expectedSymbols.fileFolderName,
+            names: new Set(oldEntry.expectedSymbols.names || []),
+            ext: oldEntry.expectedSymbols.ext,
+          });
+        }
+        this.perfEntries += oldEntry.perfEntries || 0;
+        for (const [op, sites] of Object.entries(oldEntry.byOpcodeSites || {})) {
+          if (!this.byOpcodeSites[op]) this.byOpcodeSites[op] = [];
+          this.byOpcodeSites[op].push(...sites);
+        }
+        newFiles[rel] = oldEntry;
+        cachedCount++;
+      } else {
+        const targetFolderPath = path.join(this.quarkDir, expectedFolder);
+        if (incremental && fs.existsSync(targetFolderPath)) {
+          fs.rmSync(targetFolderPath, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+        }
+        console.log(`[+] 분해 중: ${rel}`);
+        const record = this.processFile(abs, rel);
+        activeFolders.add(record.fileFolder);
+        newFiles[rel] = { sha256, ...record };
+        rebuiltCount++;
+      }
+    }
+
+    if (incremental) {
+      for (const [oldRel, oldEntry] of Object.entries(oldManifest.files)) {
+        if (!newFiles[oldRel]) removedCount++;
+        if (oldEntry && oldEntry.fileFolder && !activeFolders.has(oldEntry.fileFolder)) {
+          const staleDir = path.join(this.quarkDir, oldEntry.fileFolder);
+          if (fs.existsSync(staleDir)) {
+            fs.rmSync(staleDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+          }
+        }
+      }
+    }
+
+    fs.writeFileSync(
+      this.manifestPath,
+      JSON.stringify({ manifestVersion: 1, configHash, files: newFiles }, null, 2),
+      'utf-8',
+    );
+
+    return { incremental, cachedCount, rebuiltCount, removedCount };
+  }
+
+  writeSymbolsTsv() {
+    const header = 'file\tlines\tkind\tcontainer\tname\trole\tcalls\tcalled_by\tquark_path';
+    const sorted = [...this.symbols].sort((a, b) => {
+      if (a.file !== b.file) return a.file.localeCompare(b.file);
+      const aLine = a.startLine ?? 0;
+      const bLine = b.startLine ?? 0;
+      if (aLine !== bLine) return aLine - bLine;
+      return a.name.localeCompare(b.name);
+    });
+    const rows = [header];
+    for (const sym of sorted) {
+      const linesCol = sym.startLine != null && sym.endLine != null ? `L${sym.startLine}-${sym.endLine}` : '-';
+      const containerCol = sym.container || '-';
+      const qPath = path.posix.join('quark', sym.quarkRelPath.split(path.sep).join('/'));
+      rows.push([
+        sym.file,
+        linesCol,
+        sym.kind,
+        containerCol,
+        sym.name,
+        sym.role,
+        sym.callsCount || 0,
+        sym.calledByCount || 0,
+        qPath,
+      ].join('\t'));
+    }
+    const outPath = path.join(this.outputDir, 'symbols.tsv');
+    fs.writeFileSync(outPath, `${rows.join('\n')}\n`, 'utf-8');
+    console.log(`[+] 심볼 색인(symbols.tsv) 작성 완료: ${outPath}`);
   }
 
   collectTopologyGraphData() {
@@ -2387,11 +4122,15 @@ class QuarkFolderEngine {
     const idMap = new Map();
     const directoryMap = new Map();
 
-    const addNode = (id, label, type, val = 1, parent = -1) => {
+    const addNode = (id, label, type, val = 1, parent = -1, meta = {}) => {
       if (idMap.has(id)) return idMap.get(id);
       const index = nodes.length;
       idMap.set(id, index);
-      nodes.push({ id, label, type, val, parent });
+      const nodeObj = { id, label, type, val, parent };
+      if (meta.loc) nodeObj.loc = meta.loc;
+      if (meta.callsCount) nodeObj.callsCount = meta.callsCount;
+      if (meta.calledByCount) nodeObj.calledByCount = meta.calledByCount;
+      nodes.push(nodeObj);
       return index;
     };
 
@@ -2412,10 +4151,22 @@ class QuarkFolderEngine {
       const entries = fs.readdirSync(currPath, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
+        if (entry.name === 'calls' || entry.name === 'called_by' || entry.name.startsWith('loc__')) continue;
 
         const fullPath = path.join(currPath, entry.name);
         const relPath = path.relative(this.quarkDir, fullPath);
         const nodeId = `quark::${relPath}`;
+
+        const meta = {};
+        for (const child of fs.readdirSync(fullPath, { withFileTypes: true })) {
+          if (child.isDirectory() && child.name.startsWith('loc__L')) {
+            meta.loc = child.name.slice(5);
+          } else if (child.isDirectory() && child.name === 'calls') {
+            meta.callsCount = fs.readdirSync(path.join(fullPath, 'calls')).length;
+          } else if (child.isDirectory() && child.name === 'called_by') {
+            meta.calledByCount = fs.readdirSync(path.join(fullPath, 'called_by')).length;
+          }
+        }
 
         let type = 'generic_stmt';
         let label = entry.name;
@@ -2423,6 +4174,11 @@ class QuarkFolderEngine {
         else if (entry.name.startsWith('class__')) { type = 'class'; label = entry.name.replace('class__', ''); }
         else if (entry.name.startsWith('interface__')) { type = 'interface'; label = entry.name.replace('interface__', ''); }
         else if (entry.name.startsWith('struct__')) { type = 'struct'; label = entry.name.replace('struct__', ''); }
+        else if (entry.name.startsWith('record__')) { type = 'record'; label = entry.name.replace('record__', ''); }
+        else if (entry.name.startsWith('enum__')) { type = 'enum'; label = entry.name.replace('enum__', ''); }
+        else if (entry.name.startsWith('namespace__')) { type = 'namespace'; label = entry.name.replace('namespace__', ''); }
+        else if (entry.name.startsWith('module__')) { type = 'module'; label = entry.name.replace('module__', ''); }
+        else if (entry.name.startsWith('type_alias__')) { type = 'type'; label = entry.name.replace('type_alias__', ''); }
         else if (entry.name.startsWith('fn__')) { type = 'function'; label = entry.name.replace('fn__', ''); }
         else if (entry.name.startsWith('field__')) { type = 'field'; label = entry.name.replace('field__', ''); }
         else if (entry.name.startsWith('var__')) { type = 'var'; label = entry.name.replace('var__', ''); }
@@ -2434,7 +4190,7 @@ class QuarkFolderEngine {
 
         const sizeVal = type === 'file' ? 10 : type === 'class' ? 8 : type === 'function' ? 6 : type === 'annotation' ? 5 : 3;
         const nodeParent = topLevel && type === 'file' ? directoryParent(label) : parent;
-        const index = addNode(nodeId, label, type, sizeVal, nodeParent);
+        const index = addNode(nodeId, label, type, sizeVal, nodeParent, meta);
         scanDir(fullPath, index);
       }
     };
@@ -2636,7 +4392,12 @@ class QuarkFolderEngine {
         function showDetails(index) {
           selected=index; const node=data.nodes[index];
           document.getElementById('node-name').textContent=node.label;
-          document.getElementById('node-type').textContent=node.type.replaceAll('_',' ')+' · '+children[index].length+' children · '+node.id.replace('quark::','');
+          const parts = [node.type.replaceAll('_',' '), children[index].length+' children'];
+          if (node.loc) parts.push(node.loc);
+          if (node.callsCount) parts.push('calls '+node.callsCount);
+          if (node.calledByCount) parts.push('called_by '+node.calledByCount);
+          parts.push(node.id.replace('quark::',''));
+          document.getElementById('node-type').textContent=parts.join(' · ');
         }
 
         function choose(index) {
@@ -2680,46 +4441,109 @@ class QuarkFolderEngine {
 ================================================================================
 
 본 디렉터리는 'Everything is a folder' 설계 철학에 따라 정적 분석 완료된 소스 코드 위상 맵입니다.
-에이전트가 소스 코드를 읽거나 수정하는 작업을 진행할 때, 불필요한 토큰 낭비를 차단하고 
-Hallucination을 방지하기 위해 다음 탐색 규칙을 반드시 준수하여 인지 구조를 최적화하십시오.
+에이전트가 소스 코드를 읽거나 수정하는 작업을 진행할 때, 불필요한 토큰 낭비를 차단하고
+Hallucination을 방지하기 위해 다음 탐색 규칙을 준수하십시오.
 
 --------------------------------------------------------------------------------
-📌 [핵심 행동 강령]
+📌 [핵심 행동 강령 — 4단계 타겟 탐색]
 --------------------------------------------------------------------------------
-1. ❌ 원본 코드 파일을 처음부터 끝까지 전체 다 읽지 마십시오. (심한 토큰 낭비 및 인지 오버헤드 유발)
-2. 🔍 작업 공간 내의 '_mirror/' 또는 '_axon/' 구조적 스냅샷을 'list_dir' 도구로 먼저 확인하십시오.
-3. 🎯 분석 또는 수정의 타겟이 되는 메서드(fn__) 폴더나 어노테이션(annotation__) 폴더 경로로 직행하십시오.
-4. 🧠 최소한의 폴더 컨텍스트(Statement, Condition 등)만을 확인하고 작업 범위(Scope)를 제한하십시오.
+1. 📇 먼저 'symbols.tsv' 를 검색해 파일, 정확한 줄 번호(Lstart-end), fan-in/fan-out 을 확인하십시오.
+   $ rg "<심볼명>" symbols.tsv
+2. 🔍 도메인 역할이나 심볼 종류별로 좁힐 때는 '_mirror/by_role/' 또는 '_mirror/by_kind/' 심볼릭 링크를 조회하십시오.
+3. 🔗 수정 전 영향 범위(누가 이 함수를 호출하는지 / 이 함수가 무엇을 호출하는지)는
+   해당 함수 쿼크의 'calls/', 'called_by/' 또는 '_axon/called_by/' 에서 확인하십시오.
+4. 🎯 원본 소스 파일을 전체 읽지 말고, 'loc__L<start>-<end>'(또는 symbols.tsv 의 lines 컬럼) 범위에
+   해당하는 줄만 부분 읽기로 열어 확인하고 수정하십시오.
 
 --------------------------------------------------------------------------------
-📂 [계층 폴더 구조 명세]
+📂 [출력 디렉터리 구조 명세]
 --------------------------------------------------------------------------------
-* quark/
+* symbols.tsv          <-- 전체 심볼 요약 테이블 (file, lines, kind, container, name, role, calls, called_by, quark_path)
+* quark/               <-- 기본(--depth symbol)은 심볼 단위까지 생성, --depth stmt 시 구문 트리까지 생성
   └─ file__[파일명]/
      └─ [class/interface/struct]__[심볼명]/
-        ├─ annotation__[어노테이션명]/    <-- 스프링 웹 엔드포인트 및 DI 정보 주입
-        ├─ var__[멤버변수명]/
+        ├─ loc__L<start>-<end>/         <-- 원본 소스 줄 범위
+        ├─ annotation__[어노테이션명]/   <-- 스프링/레일즈 어노테이션 및 매크로
+        ├─ field__[필드명]/
         └─ fn__[메서드명]/
-           └─ stmt_idx__[구문유형]/        <-- if, while, return, try 등의 제어 흐름 분해
+           ├─ loc__L<start>-<end>/
+           ├─ calls/                    <-- 호출 대상 쿼크로의 상대 심볼릭 링크 (중복 시 ambiguous__ 접두어)
+           └─ called_by/                <-- 역호출자 쿼크로의 상대 심볼릭 링크
 
 * _mirror/
-  ├─ by_kind/     <-- 심볼의 종류별 모아보기 (class, struct, fn, var 등)
-  ├─ by_role/     <-- 프로젝트 도메인 역할별 모아보기 (web_endpoint, business_logic 등)
-  └─ by_file/     <-- 소스 파일별 연관 쿼크 모아보기
+  ├─ by_kind/          <-- 심볼 종류별 실제 심볼릭 링크 (cd 로 해당 쿼크 폴더로 바로 이동 가능)
+  ├─ by_role/          <-- 도메인 역할별 실제 심볼릭 링크 (web_endpoint, business_logic 등)
+  └─ by_file/          <-- 파일별 실제 심볼릭 링크
 
-* _axon/          <-- 쿼크와 미러 폴더 간의 상호 의존성(의존 연결 관계) 및 Opcode 색인
+* _axon/
+  ├─ calls/            <-- 호출자별 호출 대상 심볼릭 링크 색인
+  ├─ called_by/        <-- 피호출자별 역호출자 심볼릭 링크 색인
+  └─ by_opcode/        <-- (PTX 분석 시) Opcode 사용 위치 색인
+
+* .quarkify-manifest.json  <-- SHA-256 기반 증분 갱신 캐시 (--full 로 전체 재빌드 가능)
 
 --------------------------------------------------------------------------------
 🛠️ [유용한 터미널 명령어 템플릿]
 --------------------------------------------------------------------------------
-* 특정 컨트롤러의 GetMapping 라우팅 및 try-catch 예외 흐름을 시각화할 때:
-  $ tree [output_dir]/quark/file__[파일명].java/class__[클래스명]/fn__[메서드명]
+* 심볼 위치 및 호출 빈도 즉시 검색:
+  $ rg "validate" [output_dir]/symbols.tsv
 
-* 프로젝트 내에서 특정 API 호출('call__...')을 수행하는 모든 노드 영역 탐색:
-  $ fd -t d "call__[API명]" [output_dir]/quark
+* 특정 함수가 깨뜨릴 수 있는 역호출자 목록 확인:
+  $ ls -l [output_dir]/quark/file__[파일명]/class__[클래스명]/fn__[메서드명]/called_by
 
-* 도메인 역할(예: web_endpoint)을 담당하는 모든 모듈 목록을 평평하게 조회:
-  $ ls [output_dir]/_mirror/by_role/web_endpoint
+* 도메인 역할(예: web_endpoint) 모듈 심볼릭 링크 조회:
+  $ ls -l [output_dir]/_mirror/by_role/web_endpoint
+
+* 제어 흐름(if/for/try) 폴더까지 필요할 때 / Git hook 자동 갱신 설치:
+  $ quarkify sync --depth stmt
+  $ quarkify hook install
+
+--------------------------------------------------------------------------------
+📊 [현재 프로젝트 스냅샷 — ${CONFIG.name}]
+--------------------------------------------------------------------------------
+${(() => {
+  const roleCounts = {};
+  for (const s of this.symbols) roleCounts[s.role] = (roleCounts[s.role] || 0) + 1;
+  const roleSummary = Object.entries(roleCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([r, c]) => `${r}(${c})`)
+    .join(', ');
+  const qName = (s) => (s.container ? `${s.container}.${s.name}` : s.name);
+  const topCalledBy = [...this.symbols]
+    .filter((s) => s.calledByCount > 0)
+    .sort((a, b) => b.calledByCount - a.calledByCount)
+    .slice(0, 8);
+  const topCalls = [...this.symbols]
+    .filter((s) => s.callsCount > 0)
+    .sort((a, b) => b.callsCount - a.callsCount)
+    .slice(0, 8);
+  const sampleSym = topCalledBy[0] || topCalls[0] || this.symbols[0];
+  const lines = [
+    `* 요약: 파일 ${this.filePaths.size}개 | 심볼 ${this.symbols.length}개 | 호출 엣지 ${this.callEdges.length}개`,
+    `* 역할 분포: ${roleSummary || '없음'}`,
+  ];
+  if (topCalledBy.length) {
+    lines.push('* 핵심 피호출 허브 (called_by 상위):');
+    for (const s of topCalledBy) {
+      lines.push(`  - ${qName(s)} (${s.file}:L${s.startLine}-${s.endLine}, role=${s.role}, called_by=${s.calledByCount}, calls=${s.callsCount})`);
+    }
+  }
+  if (topCalls.length) {
+    lines.push('* 핵심 오케스트레이터 (calls 상위):');
+    for (const s of topCalls) {
+      lines.push(`  - ${qName(s)} (${s.file}:L${s.startLine}-${s.endLine}, role=${s.role}, calls=${s.callsCount}, called_by=${s.calledByCount})`);
+    }
+  }
+  lines.push('* 추천 AI 조회 커맨드:');
+  lines.push('  $ quarkify map');
+  if (sampleSym) {
+    lines.push(`  $ quarkify find ${sampleSym.name}`);
+    lines.push(`  $ quarkify refs ${qName(sampleSym)}`);
+    lines.push(`  $ quarkify read ${qName(sampleSym)}`);
+  }
+  lines.push('  $ quarkify open');
+  return lines.join('\n');
+})()}
 ================================================================================
 `;
     const outPath = path.join(this.outputDir, 'ai_context_guide.txt');
@@ -2755,6 +4579,13 @@ function splitParamsTopLevel(text) {
   return out;
 }
 
+const IGNORED_SCAN_DIRS = new Set([
+  '.cache', '.codex-work', '.git', '.idea', '.next', '.nuxt', '.quarkify', '.serena',
+  '.turbo', '.venv', '.vercel', '.vs', 'DerivedData', 'Pods', 'TestResults', '__pycache__',
+  'bin', 'build', 'coverage', 'dist', 'node_modules', 'obj', 'out', 'playwright-report',
+  'target', 'vendor', 'venv',
+]);
+
 // ─── Glob 파일 검색 및 매칭 헬퍼 (Glob File Search & Match Helpers) ───
 function getFilesRecursively(dir, files = []) {
   if (!fs.existsSync(dir)) return files;
@@ -2762,7 +4593,7 @@ function getFilesRecursively(dir, files = []) {
   for (const entry of entries) {
     const res = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name !== '.git' && entry.name !== 'node_modules') {
+      if (!IGNORED_SCAN_DIRS.has(entry.name)) {
         getFilesRecursively(res, files);
       }
     } else {
@@ -2881,6 +4712,14 @@ async function main() {
   }
   const srcRoot = fs.realpathSync(CONFIG.srcDir);
   CONFIG.outDir = validateOutputDir(CONFIG.outDir, srcRoot);
+  const quarkifyDir = path.join(srcRoot, '.quarkify');
+  if (isInsideDir(quarkifyDir, CONFIG.outDir)) {
+    mkdirSync(quarkifyDir);
+    const giPath = path.join(quarkifyDir, '.gitignore');
+    if (!fs.existsSync(giPath)) {
+      fs.writeFileSync(giPath, '*\n', 'utf-8');
+    }
+  }
 
   // Glob 파일 스캔 및 매핑 (Glob File Scan and Mapping)
   let resolvedFiles = [];
@@ -2910,23 +4749,19 @@ async function main() {
     process.exit(1);
   }
 
-  const engine = new QuarkFolderEngine(CONFIG.outDir);
-  engine.init();
-  engine.planFileFolders(resolvedFiles);
-
-  for (const rel of resolvedFiles) {
-    const abs = validateSourceFilePath(srcRoot, rel);
-    if (!fs.existsSync(abs)) { console.log(`[-] 건너뜀: ${rel}`); continue; }
-    console.log(`[+] 분해 중: ${rel}`);
-    engine.processFile(abs, rel);
+  const engine = new QuarkFolderEngine(CONFIG.outDir, { depth: EFFECTIVE_DEPTH });
+  const incStats = engine.runWithIncremental(resolvedFiles, srcRoot, { forceFull: cli.full });
+  if (incStats.incremental) {
+    console.log(`\n⚡ 증분 갱신: ${incStats.rebuiltCount}개 재빌드 / ${incStats.cachedCount}개 캐시 / ${incStats.removedCount}개 삭제`);
   }
 
-  console.log('\n🪞 미러 구성...');
+  console.log('\n🪞 미러 구성 (심볼릭 링크)...');
   engine.buildMirrors();
-  console.log('🔗 액손 + by_opcode 인덱스...');
-  engine.buildAxons();
+  console.log('🔗 호출 그래프(calls/called_by) + _axon 색인...');
+  engine.buildCallGraph();
 
-  // 시각화 뷰어 및 AI 가이드 자동 생성 (Automatically generate visualization viewer and AI guide)
+  // 심볼 색인, 시각화 뷰어 및 AI 가이드 자동 생성
+  engine.writeSymbolsTsv();
   engine.writeHtmlViewer();
   engine.writeAiContextGuide();
 
@@ -2934,9 +4769,10 @@ async function main() {
   console.log('\n=============================================');
   console.log(` 🎉 ${CONFIG.name} 쿼크나이제이션 완료!`);
   console.log('=============================================');
+  console.log(` 📐 분석 깊이:        ${EFFECTIVE_DEPTH}`);
   console.log(` ⚛️  쿼크 폴더:        ${s.quarkCount}`);
-  console.log(` 🪞 미러 폴더:        ${s.mirrorCount}`);
-  console.log(` 🔗 액손:             ${s.axonCount}`);
+  console.log(` 🪞 미러 엔트리:      ${s.mirrorCount}`);
+  console.log(` 🔗 호출 엣지:        ${s.axonCount}`);
   console.log(` 📊 perf 임베드:      ${s.perfEntries}`);
   console.log(` 🔣 opcode 종류:      ${s.opcodeFamilies}`);
 

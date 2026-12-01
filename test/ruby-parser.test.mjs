@@ -219,7 +219,7 @@ test('control flow inside a method is decomposed into statement folders', async 
       '  end',
       'end',
       '',
-    ].join('\n'));
+    ].join('\n'), ['--depth', 'stmt']);
 
     assert.equal(result.status, 0, result.stderr);
     const entries = await listRelativeEntries(fileQuark);

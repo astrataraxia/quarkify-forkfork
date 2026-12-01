@@ -391,7 +391,7 @@ test('generated output redacts literals from fields, annotations, and returns', 
       guessRole() { return 'general'; },
     }`);
 
-    const result = runQuarkify(configPath, ['--allow-executable-config']);
+    const result = runQuarkify(configPath, ['--allow-executable-config', '--depth', 'stmt']);
 
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const entries = (await listRelativeEntries(outDir)).join('\n');

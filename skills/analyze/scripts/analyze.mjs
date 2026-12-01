@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
-import { lstat, mkdtemp, mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SUPPORTED_EXTENSIONS = new Set([
-  '.cc', '.cpp', '.cu', '.cuh', '.cxx', '.h', '.hpp', '.java', '.js', '.jsx',
+  '.cc', '.cpp', '.cs', '.cu', '.cuh', '.cxx', '.h', '.hpp', '.java', '.js', '.jsx',
   '.cjs', '.m', '.metal', '.mjs', '.mm', '.ptx', '.py', '.rb', '.ts', '.tsx', '.zig',
 ]);
 
 const IGNORED_DIRECTORIES = new Set([
-  '.cache', '.git', '.next', '.nuxt', '.quarkify', '.venv', 'DerivedData', 'Pods',
-  '__pycache__', 'build', 'coverage', 'dist', 'node_modules', 'out', 'target', 'vendor', 'venv',
+  '.cache', '.codex-work', '.git', '.idea', '.next', '.nuxt', '.quarkify', '.serena',
+  '.turbo', '.venv', '.vercel', '.vs', 'DerivedData', 'Pods', 'TestResults', '__pycache__',
+  'bin', 'build', 'coverage', 'dist', 'node_modules', 'obj', 'out', 'playwright-report',
+  'target', 'vendor', 'venv',
 ]);
 
 function assertSupportedNode() {
@@ -76,8 +77,34 @@ function safeProjectName(root) {
   return path.basename(root).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80) || 'project';
 }
 
-export async function analyze(projectRoot = process.cwd()) {
+function parseAnalyzeArgs(args) {
+  let depth = null;
+  let full = false;
+  let projectRoot = process.cwd();
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--full') {
+      full = true;
+    } else if (arg === '--depth' || arg.startsWith('--depth=')) {
+      const val = arg === '--depth' ? args[++i] : arg.slice('--depth='.length);
+      if (val !== 'symbol' && val !== 'stmt') {
+        throw new Error(`Invalid --depth value: ${val ?? '(missing)'} (expected 'symbol' or 'stmt')`);
+      }
+      depth = val;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (positional.length > 0) projectRoot = positional[0];
+  return { projectRoot, depth, full };
+}
+
+export async function analyze(projectRoot = process.cwd(), options = {}) {
   assertSupportedNode();
+  const { depth = null, full = false, strictCoverage = false, quiet = false } = options;
   const root = await realpath(path.resolve(projectRoot));
   await assertDirectory(root);
 
@@ -97,8 +124,8 @@ export async function analyze(projectRoot = process.cwd()) {
     if (error.code !== 'EEXIST') throw error;
   }
 
-  const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), 'quarkify-plugin-'));
-  const configPath = path.join(temporaryDirectory, 'config.json');
+  const configPath = path.join(outputRoot, 'config.json');
+  await rejectSymlink(configPath);
   const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const cliPath = path.join(pluginRoot, 'quarkify.mjs');
   const config = JSON.stringify({
@@ -109,35 +136,42 @@ export async function analyze(projectRoot = process.cwd()) {
     perfData: {},
   }, null, 2);
 
-  try {
-    await writeFile(configPath, config, { encoding: 'utf8', mode: 0o600 });
-    const result = spawnSync(process.execPath, [cliPath, configPath], {
-      cwd: root,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-    });
+  const cliArgs = [cliPath];
+  if (depth) cliArgs.push('--depth', depth);
+  if (full) cliArgs.push('--full');
+  if (strictCoverage) cliArgs.push('--strict-coverage');
+  cliArgs.push(configPath);
 
+  await writeFile(configPath, `${config}\n`, { encoding: 'utf8', mode: 0o600 });
+  const result = spawnSync(process.execPath, cliArgs, {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+  if (!quiet || result.status !== 0) {
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
-    if (result.error) throw result.error;
-    if (result.status !== 0) process.exitCode = result.status ?? 1;
-    if (result.status !== 0) return null;
-  } finally {
-    await rm(temporaryDirectory, { recursive: true, force: true });
   }
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exitCode = result.status ?? 1;
+  if (result.status !== 0) return null;
 
   return {
     projectRoot: root,
     sourceFiles: sourceFiles.length,
     extensions: extensionCounts(sourceFiles),
     outputDir,
+    config: configPath,
+    symbols: path.join(outputDir, 'symbols.tsv'),
     viewer: path.join(outputDir, 'index.html'),
     guide: path.join(outputDir, 'ai_context_guide.txt'),
   };
 }
 
 async function main() {
-  const result = await analyze(process.argv[2]);
+  const { projectRoot, depth, full } = parseAnalyzeArgs(process.argv.slice(2));
+  const result = await analyze(projectRoot, { depth, full });
   if (result) console.log(`QUARKIFY_RESULT ${JSON.stringify(result)}`);
 }
 
