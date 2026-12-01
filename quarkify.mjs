@@ -373,7 +373,7 @@ const OUTPUT_MARKER = '.quarkify-output';
 
 // One source for every version string the user actually sees. Keep in step with
 // package.json and the plugin manifests on release.
-const QUARKIFY_VERSION = '1.1.0';
+const QUARKIFY_VERSION = '2.0.0';
 
 // One predicate, so an extension can never be recognized by discovery and then
 // dropped by the parser. `.mjs`/`.cjs` were missing here, which is why the

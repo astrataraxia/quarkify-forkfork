@@ -2,15 +2,15 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "quarkify",
   "displayName": "Quarkify",
-  "version": "1.1.0",
-  "description": "Analyze local source repositories and build AI-ready topology maps with Quarkify.",
+  "version": "2.0.0",
+  "description": "AI 코딩 에이전트용 로컬 코드 위상 맵·호출 그래프·심볼 조회 도구",
   "author": {
-    "name": "teamjupiter",
-    "url": "https://github.com/companyjupiter"
+    "name": "astrataraxia",
+    "url": "https://github.com/astrataraxia"
   },
-  "homepage": "https://github.com/companyjupiter/quarkify",
-  "repository": "https://github.com/companyjupiter/quarkify",
+  "homepage": "https://github.com/astrataraxia/quarkify-forkfork",
+  "repository": "https://github.com/astrataraxia/quarkify-forkfork",
   "license": "Apache-2.0",
-  "keywords": ["code-analysis", "repository-map", "static-analysis"],
+  "keywords": ["code-analysis", "repository-map", "static-analysis", "call-graph"],
   "skills": "./skills/"
 }

@@ -1,27 +1,27 @@
 {
   "name": "quarkify",
-  "version": "1.1.0",
-  "description": "Analyze local source repositories and build AI-ready topology maps with Quarkify.",
+  "version": "2.0.0",
+  "description": "AI 코딩 에이전트용 로컬 코드 위상 맵·호출 그래프·심볼 조회 도구",
   "author": {
-    "name": "teamjupiter",
-    "url": "https://github.com/companyjupiter"
+    "name": "astrataraxia",
+    "url": "https://github.com/astrataraxia"
   },
-  "homepage": "https://github.com/companyjupiter/quarkify",
-  "repository": "https://github.com/companyjupiter/quarkify",
+  "homepage": "https://github.com/astrataraxia/quarkify-forkfork",
+  "repository": "https://github.com/astrataraxia/quarkify-forkfork",
   "license": "Apache-2.0",
-  "keywords": ["code-analysis", "repository-map", "static-analysis"],
+  "keywords": ["code-analysis", "repository-map", "static-analysis", "call-graph"],
   "skills": "./skills/",
   "interface": {
     "displayName": "Quarkify",
-    "shortDescription": "Map and summarize local source repositories.",
-    "longDescription": "Run Quarkify without writing a configuration file, then summarize the generated source topology and link to its local HTML viewer.",
-    "developerName": "teamjupiter",
+    "shortDescription": "로컬 코드베이스 구조·심볼·호출 그래프 고속 분석",
+    "longDescription": "별도 설정 없이 현재 저장소의 .quarkify/에 위상 맵, 호출 그래프, 오프라인 HTML 뷰어를 생성하고 AI가 토큰 최소화로 탐색할 수 있게 돕습니다.",
+    "developerName": "astrataraxia",
     "category": "Developer Tools",
     "capabilities": [],
-    "websiteURL": "https://github.com/companyjupiter/quarkify",
+    "websiteURL": "https://github.com/astrataraxia/quarkify-forkfork",
     "defaultPrompt": [
-      "Analyze this repository with Quarkify.",
-      "Map this codebase and summarize its structure."
+      "quarkify map으로 이 저장소의 구조를 파악해 줘.",
+      "quarkify로 핵심 엔드포인트와 호출 관계를 요약해 줘."
     ]
   }
 }

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Analyze with Quarkify"
-  short_description: "Analyze codebases with Quarkify locally"
-  default_prompt: "Use $analyze to map and summarize this codebase with Quarkify."
+  display_name: "Quarkify 코드 분석"
+  short_description: "로컬 코드베이스 위상 맵 및 호출 그래프 조회"
+  default_prompt: "quarkify map으로 이 저장소의 구조와 핵심 심볼을 파악해 줘."

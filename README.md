@@ -1,230 +1,144 @@
-# Quarkify v1.1.0 ⚛️
+# Quarkify v2.0.0
 
-> **"Everything is a folder" Philosophy — Local-First Static Analysis Engine & Source Code Topology Map Builder**
+**AI 코딩 에이전트를 위한 무의존(Zero-Dependency) 로컬 정적 코드 위상 분석 엔진 & CLI**
 
-Quarkify is a configuration-driven static analysis engine that parses complex source code and materializes its structure into a physical directory tree. It creates an **AI-Ready Code Map** that allows AI coding agents (LLMs) to navigate and analyze massive codebases locally without opening files, while helping human developers easily grasp project architecture at a glance.
+Quarkify는 소스 코드를 외부로 전송하거나 서버를 띄우지 않고, 로컬에서 빠르게 **프로젝트 지도(`map`), 심볼 검색(`find`), 호출 그래프(`refs`), 부분 코드 읽기(`read`), 오프라인 HTML 뷰어(`open`)**를 제공합니다.
 
----
-
-## 🎨 Core Identity & Philosophy
-
-### 📁 Everything is a folder
-Quarkify does not rely on abstract metadata files like JSON. It materializes every class, method, field, and even control flow statements into **pure physical directory paths**.
-By turning the filesystem itself into a structured codebase knowledge database, Quarkify integrates seamlessly with powerful Unix-like CLI utilities such as `ls`, `tree`, `fd`, `find`, and `rg`.
-
-### 💻 Local-First Design
-Specifically optimized for the **developer's local machine and terminal interface**, rather than remote cloud transfers or sandboxed execution spaces. It is designed to let developers and local AI agents traverse local directories to isolate code scope with maximum speed and zero network overhead.
-
-### 🤖 Mind-Blowing Synergy with AI Coding Agents (LLMs)
-The physical directory topology map created by Quarkify unleashes **incredible speed and correctness** when combined with state-of-the-art AI agents (e.g., Antigravity, Claude, GPT).
-* **Save Over 90% in Token Costs**: No need to feed giant source files or whole projects into the LLM context. The AI can simply check the quark directory paths and target-jump (`cd` or `ls`) directly into the exact class or method folder, keeping context sizes minimal and saving immense token bandwidth.
-* **0% Hallucination**: Because the quark layout is materialized as real OS filesystem folders rather than abstract schema JSON, the LLM is fundamentally prevented from misinterpreting or hallucinating the layout of the project.
-* **Lightning-Fast Iteration**: AI agents leverage standard CLI commands (`fd`, `tree`) to immediately comprehend the call dependencies (`_axon`) and symbol categorizations (`by_role`), yielding highly precise edits in seconds.
+> **핵심 설계 원칙**
+> - **내 PC에 딱 1회 전역 설치**: 타깃 프로젝트에 설정 파일이나 소스를 복사할 필요가 없습니다.
+> - **타깃 저장소 무오염**: 모든 산출물은 `<프로젝트>/.quarkify/` 안에만 생성되며, 내부 `.quarkify/.gitignore`(`*`)로 `git status`를 깨끗하게 유지합니다.
+> - **자동 증분 갱신 & 자동 캐시 무효화**: 변경이 없을 때는 ~40~70ms 만에 인프로세스 응답하고, 이 저장소의 파서를 업데이트하면 `engineHash`로 구 캐시를 자동 무효화합니다.
 
 ---
 
-## ✨ Key Advanced Features
-
-* **Python Support & Runtime Versioning**: Since Python has strong runtime dependencies, Quarkify dynamically queries and writes the current interpreter version inside a `python_version__[version]` directory inside the file quark.
-* **Indentation-Based Python Statement Parser**: Parses indentation-based Python syntax recursively and maps decorators, classes, functions, and control blocks (if, for, try-except-finally) into distinct folder nodes.
-* **TypeScript & JavaScript CStyle Parser Extension**: Deconstructs arrow functions (`const fn = () => ...`), class members, static properties, and asynchronous (`async`) declarations recursively into hierarchical directories.
-* **Spring Framework & Java Annotation Materialization**: Decomposes class, method, and field annotations (e.g., `@RestController`, `@Autowired`, `@GetMapping("/api")`) along with their arguments into structured `annotation__` folders.
-* **Ruby `end`-Block Parser & DSL Macro Materialization**: Tracks Ruby's keyword-delimited blocks (`def`/`class`/`module`/`case`/`rescue`) instead of braces or indentation, reading heredocs, endless methods (`def foo = expr`), and modifier `if` correctly. Class-body DSL macros (`has_many`, `validates`, `before_action`) land in `annotation__` folders exactly like Spring annotations, and `valid?`, `valid!`, `valid=` keep three distinct nodes rather than merging into one.
-* **Try-Catch-Finally Block Deconstruction**: Breaks down exception handling flows into individual physical directories under `stmt__try` representing the main `body`, resource initializers (`resource`), exception signatures (`catch___Exception`), and `finally` blocks.
-* **Built-in Glob Pattern Autoscan**: Support wildcard patterns like `**/*.java` or `src/**/*.ts` inside `sourceFiles` to recursively scan the local directory and build physical folder structures for all matched files in one execution.
-
----
-
-## 📊 Real-world Open-source Benchmarks
-
-Quarkify has been successfully tested on several large-scale open-source and enterprise repositories, proving its scalability and physical node-building correctness.
-
-1. **Project Lombok (Java)**
-   * **⚛️ Quark Folders**: **`55,913`** physical directories generated.
-   * Materialized massive compiler AST-modifying logics and multi-annotation handlers.
-2. **Hoppscotch (TypeScript/JavaScript)**
-   * **⚛️ Quark Folders**: **`15,402`** physical directories generated.
-   * Validated robust parser handling for TypeScript interfaces, classes, arrow function states, and class field properties.
-3. **Python Requests (Python)**
-   * **⚛️ Quark Folders**: **`6,726`** physical directories generated.
-   * Verified Python environment metadata auto-detection (`python_version__3_14_5`) and decorator mapping.
-4. **H2 Database (Java)**
-   * **⚛️ Quark Folders**: **`15,134`** physical directories generated.
-   * Deconstructed massive relational database kernel and file engine layouts. Successfully verified deconstruction for the massive, switch-dense `Parser.java` containing over 460 methods.
-
----
-
-## 🌐 Interactive Topology Viewer (`index.html`)
-
-Upon completion, a dark-themed visualizer dashboard **`index.html`** is generated at the root of the output directory:
-
-* **Overview Mode**: Renders the complete project topology as depth-based rings, preserving parent-child links from project and directory nodes through files, symbols, and statements.
-* **Explore Mode**: Shows a labeled view of the selected node and its direct children for focused navigation through large repositories.
-* **Local-First Standalone File**: All topological data is embedded directly into the HTML file. It runs instantly inside any modern web browser by double-clicking the file — no local server required.
-* **Zoom, Pan & Inspect**: Use the mouse wheel or toolbar controls to zoom, drag to pan, click to inspect a node, and double-click an Overview node to open it in Explore mode.
-
----
-
-## 🗂️ Output Directory Layout
-
-Once analysis completes, Quarkify physically creates three core folders, an interactive visualizer, and an AI guide under the configured output directory:
-
-* **`quark/`**: The raw source code decomposed recursively into class, method, field, and statement directories.
-* **`_mirror/`**: Categorized symbolic links grouping quarks by kind (`by_kind`), project-specific role (`by_role`), and file (`by_file`) for multi-dimensional querying.
-* **`_axon/`**: Inter-connectivity links mapping quarks back to their mirror categories, along with an opcode site registry (`by_opcode`).
-* **`index.html`**: Standalone Canvas dashboard with full-topology Overview and focused Explore modes.
-* **`ai_context_guide.txt`**: Guide directives instructing local AI coding agents (LLMs) to leverage quarks to minimize token waste and pinpoint source scopes.
-
----
-
-## 🛠️ Supported Languages
-
-* **TypeScript & JavaScript** (`.ts`, `.js`, `.tsx`, `.jsx`, `.mjs`, `.cjs`) - *Supports arrow functions, classes, interfaces, async declarations, and class field properties.*
-* **Python** (`.py`) - *Supports runtime version auto-detection, decorator parsing, and indentation-based statement (try-except-finally, if, for) deconstruction.*
-* **Java** (`.java`) - *Supports Spring Boot annotations & advanced try-catch-finally block deconstruction.*
-* **Ruby** (`.rb`) - *Keyword-block (`end`) parser: modules, classes, singleton and endless methods, case/when and rescue/ensure deconstruction. Predicate, bang and setter methods (`valid?`, `save!`, `name=`) keep distinct nodes, and class-body DSL macros (`has_many`, `validates`, `before_action`) are mapped to `annotation__` folders like Spring annotations.*
-* **Zig** (`.zig`)
-* **CUDA C++** (`.cu`, `.cuh`)
-* **C / C++** (`.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`)
-* **Metal MSL** (`.metal`)
-* **CUDA Assembly PTX** (`.ptx`)
-* **Objective-C / Objective-C++** (`.m`, `.mm`)
-
----
-
-## 🚀 Getting Started
-
-### 1. Requirements
-* [Node.js](https://nodejs.org/) v22.12.0 or higher
-
-### Use from Codex
-
-Install the repository marketplace and plugin:
+## 1. 1회 전역 설치 (요구사항: Node.js >= 22.12.0)
 
 ```bash
-codex plugin marketplace add companyjupiter/quarkify
-codex plugin add quarkify@quarkify
+git clone https://github.com/astrataraxia/quarkify-forkfork.git
+cd quarkify-forkfork
+
+npm link          # 전역 `quarkify` CLI 심볼릭 링크 설치
+quarkify setup    # AI 에이전트 전역 스킬 심볼릭 링크 연결 (Antigravity / Claude / Codex)
 ```
 
-After new changes are merged, refresh the installed plugin with:
+`npm link`와 `quarkify setup` 모두 심볼릭 링크로 연결되므로, 이후 이 저장소에서 `git pull`하거나 코드를 수정하면 **재설치 없이 모든 프로젝트에 즉시 반영**됩니다.
+
+---
+
+## 2. AI 에이전트 표준 사용 흐름
+
+어느 프로젝트 루트에서든 바로 실행합니다. 모든 조회 명령은 필요 시 `.quarkify/`를 자동으로 증분 갱신합니다.
 
 ```bash
-codex plugin marketplace upgrade quarkify
+# 1) 프로젝트 전체 구조 파악 (모듈, 진입점, 핵심 허브, 역할 분포 — 테스트 자동 분리)
+quarkify map
+quarkify map --top 5
+quarkify map --include-tests
+
+# 2) 심볼 검색 (정확한 파일:라인 범위, 역할, calls/calledBy 수 출력)
+quarkify find CollectAsync
+quarkify find route --role web_endpoint --kind fn
+
+# 3) 수정 전 영향 범위 추적 (호출 대상 calls + 역호출자 called_by)
+quarkify refs FavoriteEndpoints.GuardWriteAsync
+
+# 4) 역할별 심볼 조회
+quarkify role
+quarkify role data_access
+
+# 5) 파일 전체를 읽지 않고 해당 심볼 라인 구간만 읽기
+quarkify read StatusModel.PillFor
+quarkify read src/lib/server/db.ts:L48-59 --context 3
+
+# 6) 오프라인 HTML 위상 뷰어 열기 / 경로만 출력
+quarkify open
+quarkify open --print
 ```
 
-After installing or upgrading, restart Codex and start a new session so the skill is loaded. Then ask:
+### 추가 CLI 옵션
+
+```bash
+# 명시적 빌드 / 전체 재빌드 / 구문 트리 깊이 / 엄격 커버리지 검사
+quarkify sync [--full] [--depth symbol|stmt] [--strict-coverage]
+
+# 대형 저장소용 초경량 모드 (심볼릭 링크·HTML 생략, symbols.tsv + graph.json만 생성)
+# 이후 `quarkify open` 실행 시 HTML 뷰어를 지연 생성
+quarkify sync --index-only
+
+# 이미 최신 인덱스일 때 동기화 검사 생략 (반복 조회 시 ~30ms)
+quarkify find <query> --no-sync
+
+# 선택적 Git 훅 자동 갱신 설치 / 제거
+quarkify hook install
+quarkify hook uninstall
+
+# 전역 에이전트 스킬 연결 / 해제
+quarkify setup [--targets agy,claude,codex] [--uninstall]
+```
+
+---
+
+## 3. 지원 언어
+
+### 핵심 주력 언어 5종 (`--strict-coverage` 100% + 단위 테스트 검증)
+| 언어 | 확장자 | 주요 지원 기능 |
+| :--- | :--- | :--- |
+| **C#** | `.cs` | 파일 범위 namespace, `class`/`record`/`record struct`/`interface`/`enum`/`delegate`, primary constructor 필드·DI 의존성 추출, 중첩 제네릭·튜플 반환 타입, 어트리뷰트, 오버로드, raw/verbatim/interpolated 문자열, Razor PageModel 역할 분류 |
+| **TypeScript / JavaScript** | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `class`/`interface`/`enum`/`type_alias`, `#private` 메서드·호출, HOC 래핑(`memo(function ...)` 등), TSX JSX 닫는 태그 안전 마스킹, React `<Component />` 렌더 호출 엣지, 상대 경로 `import` 해석 |
+| **Python** | `.py` | 들여쓰기 기반 AST, 클래스/함수/데코레이터, FastAPI/Flask/Django 라우트 데코레이터(`@app.get` 등) → `web_endpoint` 자동 분류, `from ... import ...` 호출 해석 |
+| **Rust** | `.rs` | `struct`/`enum`/`trait`/`impl`/`mod`/`type`/`fn`, `#[...]` 어트리뷰트, 구조체 필드, raw string(`r#"..."#`), 라이프타임(`'a`) 안전 마스킹 |
+| **Go** | `.go` | `struct`/`interface`/`type`, 일반 함수 및 리시버 메서드(`func (s *Store) Fetch`), 구조체 필드, backtick raw string, `*_test.go` 테스트 자동 분리 |
+
+> 그 외 기존 호환 파서(Ruby, Java, Zig, C/C++, CUDA, Metal, Objective-C, PTX, ELF 바이너리)도 그대로 유지됩니다.
+
+---
+
+## 4. `.quarkify/` 산출물 구조
+
+대상 프로젝트의 `<프로젝트>/.quarkify/` 내부에만 아래 파일이 생성됩니다:
 
 ```text
-Analyze this repository with Quarkify and summarize its structure.
-```
-
-Invoke the skill explicitly with `$quarkify:analyze` when needed.
-
-### Use from Claude Code
-
-Run these commands inside Claude Code:
-
-```text
-/plugin marketplace add companyjupiter/quarkify
-/plugin install quarkify@quarkify
-/reload-plugins
-```
-
-Then ask the same natural-language request, or invoke `/quarkify:analyze` explicitly.
-
-The plugin discovers supported source files, skips common dependency and build directories, and writes the result to `.quarkify/output`. Open `.quarkify/output/index.html` for the visual map. No configuration file is required.
-
-### Run from the CLI
-
-### 2. Create Configuration File
-Prefer a data-only JSON config for shared or untrusted analysis settings.
-
-```json
-{
-  "name": "spring-demo-analysis",
-  "srcDir": "/path/to/spring-project",
-  "outDir": "/path/to/output_dir",
-  "sourceFiles": [
-    "src/main/java/**/*.java"
-  ],
-  "perfData": {},
-  "roleRules": {
-    "Controller": "web_endpoint",
-    "Repository": "data_access"
-  }
-}
-```
-
-`roleRules` assigns roles when a symbol name contains a key (case-insensitive).
-
-Executable JavaScript configs (`configs/*.mjs`) are still supported for trusted
-local workflows that need custom `guessRole` logic. They run arbitrary local
-code, so only use them from sources you trust.
-
-```javascript
-// configs/spring_analysis.mjs
-export default {
-  name: 'spring-demo-analysis',
-  srcDir: '/path/to/spring-project',
-  outDir: '/path/to/output_dir',
-
-  // Use wildcard Glob patterns to scan files recursively
-  sourceFiles: [
-    'src/main/java/**/*.java',
-  ],
-
-  perfData: {},
-
-  // Define classification rules based on symbol names
-  guessRole(name) {
-    const n = name.toLowerCase();
-    if (n.includes('controller') || n.includes('session')) return 'web_endpoint';
-    if (n.includes('service')) return 'business_logic';
-    return 'general';
-  },
-};
-```
-
-### 3. Run Quarkify
-Execute Quarkify with your config file as the argument:
-
-```bash
-node quarkify.mjs configs/spring_analysis.json
-```
-
-For trusted executable configs, opt in explicitly:
-
-```bash
-node quarkify.mjs --allow-executable-config configs/spring_analysis.mjs
+.quarkify/
+├─ .gitignore                 # 내용: `*` (대상 저장소의 git status 오염 방지)
+├─ config.json                # 자동 생성 분석 설정
+└─ output/
+   ├─ symbols.tsv             # 전체 심볼 색인 (file, lines, kind, container, name, role, calls, called_by, quark_path)
+   ├─ graph.json              # 호출 그래프 경량 JSON 색인 (`quarkify refs` 고속 조회용)
+   ├─ ai_context_guide.txt    # 프로젝트별 동적 요약 브리핑 (역할 분포, 핵심 허브, 추천 CLI)
+   ├─ index.html              # 오프라인 단일 파일 Canvas 위상 뷰어 (테스트 숨김 토글, read 명령 복사)
+   ├─ .quarkify-manifest.json # `engineHash` + `mtimeMs/size` + `sha256` 2단계 증분 캐시
+   ├─ quark/                  # 심볼 트리 (`loc__L<start>-<end>`, `field__*`, `calls/`, `called_by/`)
+   ├─ _mirror/                # `by_kind/`, `by_role/`, `by_file/` 상대 심볼릭 링크
+   └─ _axon/                  # `calls/`, `called_by/` 전역 호출 그래프 심볼릭 링크
 ```
 
 ---
 
-## 🔍 CLI Exploration Examples (The Value of "Everything is a folder")
+## 5. 개발 · 테스트 · 지속적 검증
 
-Query the topologically materialized directory trees to inspect project logic without opening raw code:
+```text
+quarkify.mjs                  # 코어 분석 엔진 (ESM, 외부 런타임 의존성 0개)
+bin/quarkify.mjs              # AI 전용 전역 CLI
+skills/analyze/               # AI 에이전트 스킬 정의 및 저장소 탐색기
+src/
+├─ engine-hash.mjs            # 엔진 전체 해시 계산 (자동 캐시 무효화)
+└─ parsers/strip.mjs          # 언어별 주석·문자열·제네릭 마스킹 모듈
+scripts/verify-corpus.mjs     # 실전 로컬 저장소 회귀·속도 벤치마크 하네스
+test/                         # Node 내장 테스트 스위트 (`node --test`)
+```
 
 ```bash
-# 1. Visualize GetMapping endpoint and try-catch control flow of 'getUser' method
-tree output_dir/quark/file__SpringTestController.java/class__SpringTestController/fn__getUser
+# 단위 테스트 전체 실행
+npm test
 
-├── annotation__GetMapping/
-│   └── arg__0____users__id_/
-└── stmt_0__try/
-    ├── body/
-    │   └── stmt_0__return/
-    ├── catch___IOException_e/
-    └── finally/
-
-# 2. Find every statement calling 'equals' API across the project
-fd -t d "call__equals" output_dir/quark
-
-# 3. Check every class/method assigned to 'web_endpoint' role
-ls output_dir/_mirror/by_role/web_endpoint
-
-# 4. Check the auto-detected Python interpreter version metadata
-ls output_dir/quark/file__api.py/python_version__*
-
-# 5. Check every TypeScript/JS quark assigned to 'state_store' role
-ls output_dir/_mirror/by_role/state_store
+# 실전 로컬 저장소 일괄 검증 (커버리지 100%, 속도, 심볼릭 링크, git 무오염)
+QUARKIFY_CORPUS=/path/to/repo1,/path/to/repo2 npm run verify:corpus
 ```
+
+GitHub Actions([.github/workflows/ci.yml](.github/workflows/ci.yml))가 `main` 푸시 및 PR마다 Node 22/24 환경에서 `npm test`와 자체 `--strict-coverage` 검증을 자동 실행합니다.
+
+---
+
+## 라이선스
+
+Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE) 참조). 원 프로젝트 [teamjupiter/quarkify](https://github.com/companyjupiter/quarkify)에서 포크해 AI 에이전트 실전 사용성 중심으로 개편했습니다.
