@@ -142,3 +142,109 @@ test('quarkify sync --index-only skips HTML/symlinks and quarkify open generates
     assert.match(html, /copy-cmd/);
   });
 });
+
+test('quarkify CLI supports PageRank/Bridge map, blast, path, focus, and git delta with cached baseline', async () => {
+  await withTempWorkspace(async (projectRoot) => {
+    await mkdir(path.join(projectRoot, 'src', 'api'), { recursive: true });
+    await mkdir(path.join(projectRoot, 'src', 'service'), { recursive: true });
+    await mkdir(path.join(projectRoot, 'src', 'db'), { recursive: true });
+    await mkdir(path.join(projectRoot, 'test'), { recursive: true });
+
+    await writeFile(path.join(projectRoot, 'src', 'db', 'repo.ts'), [
+      'export function saveOrder(id: string) {',
+      '  return id.trim();',
+      '}',
+      'export function auditOrder(id: string) {',
+      '  return id.toUpperCase();',
+      '}',
+    ].join('\n'));
+    await writeFile(path.join(projectRoot, 'src', 'service', 'order.ts'), [
+      'import { saveOrder } from "../db/repo";',
+      'export function processOrder(id: string) {',
+      '  return saveOrder(id);',
+      '}',
+    ].join('\n'));
+    await writeFile(path.join(projectRoot, 'src', 'api', 'route.ts'), [
+      'import { processOrder } from "../service/order";',
+      'export function POST(id: string) {',
+      '  return processOrder(id);',
+      '}',
+    ].join('\n'));
+    await writeFile(path.join(projectRoot, 'test', 'order.test.ts'), [
+      'import { processOrder } from "../src/service/order";',
+      'export function testOrderFlow() {',
+      '  return processOrder("ord-1");',
+      '}',
+    ].join('\n'));
+
+    // Initialize a git repository with baseline commit
+    const git = (args) =>
+      spawnSync('git', args, {
+        cwd: projectRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+    assert.equal(git(['init']).status, 0);
+    assert.equal(git(['add', '.']).status, 0);
+    assert.equal(git(['commit', '-m', 'baseline']).status, 0);
+
+    // 1) map includes PageRank Flow Hubs and Cross-Module Bridges
+    const mapRes = runBin(['map'], projectRoot);
+    assert.equal(mapRes.status, 0, mapRes.stderr || mapRes.stdout);
+    assert.match(mapRes.stdout, /## Top Flow Hubs \(PageRank\)/);
+    assert.match(mapRes.stdout, /## Cross-Module Bridges/);
+    assert.match(mapRes.stdout, /processOrder/);
+
+    // 2) blast traces N-hop reverse callers, entrypoints, and tests
+    const blastRes = runBin(['blast', 'saveOrder', '--depth', '3', '--no-sync'], projectRoot);
+    assert.equal(blastRes.status, 0, blastRes.stderr || blastRes.stdout);
+    assert.match(blastRes.stdout, /# Quarkify Blast: saveOrder/);
+    assert.match(blastRes.stdout, /## Impacted Entrypoints/);
+    assert.match(blastRes.stdout, /POST/);
+    assert.match(blastRes.stdout, /## Impacted Tests/);
+    assert.match(blastRes.stdout, /testOrderFlow/);
+
+    // 3) path finds shortest call chain from POST -> saveOrder
+    const pathRes = runBin(['path', 'POST', 'saveOrder', '--no-sync'], projectRoot);
+    assert.equal(pathRes.status, 0, pathRes.stderr || pathRes.stdout);
+    assert.match(pathRes.stdout, /Shortest path \(2 hop\(s\)\)/);
+    assert.match(pathRes.stdout, /processOrder/);
+    assert.match(pathRes.stdout, /saveOrder/);
+
+    // 4) focus outputs Minimal Read Set within budget
+    const focusRes = runBin(['focus', 'processOrder', '--budget', '3', '--no-sync'], projectRoot);
+    assert.equal(focusRes.status, 0, focusRes.stderr || focusRes.stdout);
+    assert.match(focusRes.stdout, /# Quarkify Focus: processOrder/);
+    assert.match(focusRes.stdout, /\[seed\]/);
+    assert.match(focusRes.stdout, /## Quick Read Commands/);
+
+    // 5) delta detects new connection, coupling change, and caches HEAD baseline
+    await writeFile(path.join(projectRoot, 'src', 'service', 'order.ts'), [
+      'import { saveOrder, auditOrder } from "../db/repo";',
+      'export function processOrder(id: string) {',
+      '  auditOrder(id);',
+      '  return saveOrder(id);',
+      '}',
+    ].join('\n'));
+
+    const deltaRes1 = runBin(['delta'], projectRoot);
+    assert.equal(deltaRes1.status, 0, deltaRes1.stderr || deltaRes1.stdout);
+    assert.match(deltaRes1.stdout, /# Quarkify Delta: HEAD/);
+    assert.match(deltaRes1.stdout, /## Added Connections \(\+1\)/);
+    assert.match(deltaRes1.stdout, /processOrder .*-> auditOrder/);
+    assert.match(deltaRes1.stdout, /\[cross-module\]/);
+    assert.match(deltaRes1.stdout, /## Recommended Tests/);
+    assert.match(deltaRes1.stdout, /testOrderFlow/);
+
+    // Second delta run reuses cached HEAD snapshot
+    const deltaRes2 = runBin(['delta', '--no-sync'], projectRoot);
+    assert.equal(deltaRes2.status, 0, deltaRes2.stderr || deltaRes2.stdout);
+    assert.match(deltaRes2.stdout, /\[cached baseline\]/);
+  });
+});
