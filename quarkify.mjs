@@ -38,6 +38,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import { computeEngineHash as computeRepoEngineHash } from './src/engine-hash.mjs';
+import { isTestFile } from './src/graph-analytics.mjs';
+import { renderHtmlViewer } from './src/html-viewer.mjs';
 import { blankGenerics, countDelimiters, stripCStyleCode, stripGenerics } from './src/parsers/strip.mjs';
 
 // ─── CLI / 컨피그 로드 (Load CLI / Config) ───
@@ -1855,8 +1857,20 @@ function createDirSymlink(targetAbs, linkAbs) {
   }
   const relTarget = path.relative(path.dirname(linkAbs), targetAbs) || '.';
   try {
-    fs.symlinkSync(relTarget, linkAbs, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.symlinkSync(relTarget, linkAbs, 'dir');
   } catch (err) {
+    if ((err.code === 'EPERM' || err.code === 'EACCES') && process.platform === 'win32') {
+      try {
+        fs.symlinkSync(relTarget, linkAbs, 'junction');
+        return;
+      } catch (junctionErr) {
+        if (junctionErr.code === 'EPERM' || junctionErr.code === 'EACCES') {
+          mkdirSync(linkAbs);
+          return;
+        }
+        throw junctionErr;
+      }
+    }
     if (err.code === 'EPERM' || err.code === 'EACCES') {
       mkdirSync(linkAbs);
     } else {
@@ -4137,9 +4151,17 @@ class QuarkFolderEngine {
   }
 
   collectTopologyGraphData() {
+    const LOW_LEVEL_KINDS = new Set(['var', 'generic_stmt', 'control_stmt', 'condition', 'catch', 'annotation', 'api_call']);
+    const isViewerTestPath = (relPath) => {
+      const posixPath = String(relPath || '').split(path.sep).join('/');
+      return isTestFile(posixPath) || /(?:^|\/)(?:test_[^/]+|[^/]+_test\.py)$/i.test(posixPath);
+    };
+
     const nodes = [];
     const idMap = new Map();
     const directoryMap = new Map();
+    const fileNodeMap = new Map();
+    const containerNodeMap = new Map();
 
     const addNode = (id, label, type, val = 1, parent = -1, meta = {}) => {
       if (idMap.has(id)) return idMap.get(id);
@@ -4149,326 +4171,110 @@ class QuarkFolderEngine {
       if (meta.loc) nodeObj.loc = meta.loc;
       if (meta.callsCount) nodeObj.callsCount = meta.callsCount;
       if (meta.calledByCount) nodeObj.calledByCount = meta.calledByCount;
+      if (meta.test) nodeObj.test = 1;
       nodes.push(nodeObj);
       return index;
     };
 
     const project = addNode('project::root', CONFIG.name, 'project', 12);
     const directoryParent = (relPath) => {
-      const parts = path.dirname(relPath).split(path.sep).filter((part) => part && part !== '.');
-      let parent = project, current = '';
+      const parts = path.dirname(relPath).split(/[\\/]/).filter((part) => part && part !== '.');
+      let parent = project;
+      let current = '';
       for (const part of parts) {
-        current = current ? path.join(current, part) : part;
-        if (!directoryMap.has(current)) directoryMap.set(current, addNode(`directory::${current}`, part, 'directory', 9, parent));
+        current = current ? `${current}/${part}` : part;
+        if (!directoryMap.has(current)) {
+          directoryMap.set(current, addNode(`directory::${current}`, part, 'directory', 9, parent));
+        }
         parent = directoryMap.get(current);
       }
       return parent;
     };
 
-    const scanDir = (currPath, parent = project, topLevel = false) => {
-      if (!fs.existsSync(currPath)) return;
-      const entries = fs.readdirSync(currPath, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        if (entry.name === 'calls' || entry.name === 'called_by' || entry.name.startsWith('loc__')) continue;
+    for (const [folderName, relPath] of this.filePaths.entries()) {
+      const posixFile = relPath.split(path.sep).join('/');
+      const parentDir = directoryParent(posixFile);
+      const isTest = isViewerTestPath(posixFile);
+      const fileIdx = addNode(`quark::${folderName}`, posixFile, 'file', 10, parentDir, { test: isTest });
+      fileNodeMap.set(posixFile, fileIdx);
+    }
 
-        const fullPath = path.join(currPath, entry.name);
-        const relPath = path.relative(this.quarkDir, fullPath);
-        const nodeId = `quark::${relPath}`;
+    const pendingSymbols = [];
+    for (const sym of this.symbols) {
+      if (LOW_LEVEL_KINDS.has(sym.kind)) continue;
+      const posixFile = String(sym.file || '').split(path.sep).join('/');
+      const quarkRelPosix = String(sym.quarkRelPath || '').split(path.sep).join('/');
+      if (!quarkRelPosix) continue;
+      const type = sym.kind === 'fn' ? 'function' : sym.kind === 'type_alias' ? 'type' : sym.kind;
+      const sizeVal = type === 'class' || type === 'interface' || type === 'struct' ? 8 : type === 'function' || type === 'method' ? 6 : 5;
+      const isTest = isViewerTestPath(posixFile);
+      const loc = sym.startLine ? `L${sym.startLine}-${sym.endLine || sym.startLine}` : undefined;
+      const fileIdx = fileNodeMap.get(posixFile) ?? project;
+      const idx = addNode(`quark::${quarkRelPosix}`, sym.name, type, sizeVal, fileIdx, {
+        loc,
+        callsCount: sym.callsCount || 0,
+        calledByCount: sym.calledByCount || 0,
+        test: isTest,
+      });
+      if (sym.name) containerNodeMap.set(`${posixFile}::${sym.name}`, idx);
+      pendingSymbols.push({ idx, posixFile, container: sym.container });
+    }
 
-        const meta = {};
-        for (const child of fs.readdirSync(fullPath, { withFileTypes: true })) {
-          if (child.isDirectory() && child.name.startsWith('loc__L')) {
-            meta.loc = child.name.slice(5);
-          } else if (child.isDirectory() && child.name === 'calls') {
-            meta.callsCount = fs.readdirSync(path.join(fullPath, 'calls')).length;
-          } else if (child.isDirectory() && child.name === 'called_by') {
-            meta.calledByCount = fs.readdirSync(path.join(fullPath, 'called_by')).length;
-          }
-        }
-
-        let type = 'generic_stmt';
-        let label = entry.name;
-        if (entry.name.startsWith('file__')) { type = 'file'; label = this.filePaths.get(entry.name) || entry.name.replace('file__', ''); }
-        else if (entry.name.startsWith('class__')) { type = 'class'; label = entry.name.replace('class__', ''); }
-        else if (entry.name.startsWith('interface__')) { type = 'interface'; label = entry.name.replace('interface__', ''); }
-        else if (entry.name.startsWith('struct__')) { type = 'struct'; label = entry.name.replace('struct__', ''); }
-        else if (entry.name.startsWith('record__')) { type = 'record'; label = entry.name.replace('record__', ''); }
-        else if (entry.name.startsWith('trait__')) { type = 'trait'; label = entry.name.replace('trait__', ''); }
-        else if (entry.name.startsWith('impl__')) { type = 'impl'; label = entry.name.replace('impl__', ''); }
-        else if (entry.name.startsWith('mod__')) { type = 'mod'; label = entry.name.replace('mod__', ''); }
-        else if (entry.name.startsWith('enum__')) { type = 'enum'; label = entry.name.replace('enum__', ''); }
-        else if (entry.name.startsWith('namespace__')) { type = 'namespace'; label = entry.name.replace('namespace__', ''); }
-        else if (entry.name.startsWith('module__')) { type = 'module'; label = entry.name.replace('module__', ''); }
-        else if (entry.name.startsWith('type_alias__')) { type = 'type'; label = entry.name.replace('type_alias__', ''); }
-        else if (entry.name.startsWith('fn__')) { type = 'function'; label = entry.name.replace('fn__', ''); }
-        else if (entry.name.startsWith('field__')) { type = 'field'; label = entry.name.replace('field__', ''); }
-        else if (entry.name.startsWith('var__')) { type = 'var'; label = entry.name.replace('var__', ''); }
-        else if (entry.name.startsWith('annotation__')) { type = 'annotation'; label = '@' + entry.name.replace('annotation__', ''); }
-        else if (entry.name.startsWith('stmt_')) { type = 'control_stmt'; }
-        else if (entry.name.startsWith('call__')) { type = 'api_call'; label = entry.name.replace('call__', '') + '()'; }
-        else if (entry.name.startsWith('cond__') || entry.name.startsWith('cond___')) { type = 'condition'; }
-        else if (entry.name.startsWith('catch__') || entry.name.startsWith('catch___')) { type = 'catch'; }
-
-        const sizeVal = type === 'file' ? 10 : type === 'class' ? 8 : type === 'function' ? 6 : type === 'annotation' ? 5 : 3;
-        const nodeParent = topLevel && type === 'file' ? directoryParent(label) : parent;
-        const index = addNode(nodeId, label, type, sizeVal, nodeParent, meta);
-        scanDir(fullPath, index);
+    for (const item of pendingSymbols) {
+      if (!item.container) continue;
+      const containerIdx = containerNodeMap.get(`${item.posixFile}::${item.container}`);
+      if (containerIdx !== undefined && containerIdx !== item.idx) {
+        nodes[item.idx].parent = containerIdx;
       }
-    };
+    }
 
-    scanDir(this.quarkDir, project, true);
-    return { nodes, linkCount: nodes.filter((node) => node.parent >= 0).length };
+    // Mark directory nodes as test only when all descendant files are tests
+    const dirHasProd = new Set();
+    const dirHasTest = new Set();
+    for (const [, fileIdx] of fileNodeMap.entries()) {
+      const isTest = Boolean(nodes[fileIdx].test);
+      let cur = nodes[fileIdx].parent;
+      while (cur >= 0 && nodes[cur]?.type === 'directory') {
+        if (isTest) dirHasTest.add(cur);
+        else dirHasProd.add(cur);
+        cur = nodes[cur].parent;
+      }
+    }
+    for (const dIdx of dirHasTest) {
+      if (!dirHasProd.has(dIdx)) nodes[dIdx].test = 1;
+    }
+
+    const edges = [];
+    const edgeSet = new Set();
+    const toNodeId = (ref) => {
+      if (!ref) return '';
+      const raw = typeof ref === 'string' ? ref : `quark/${ref.quarkRelPath}`;
+      return raw.split(path.sep).join('/').replace(/^quark\//, 'quark::');
+    };
+    for (const edge of this.callEdges) {
+      const fromIdx = idMap.get(toNodeId(edge.caller || edge.from));
+      const toIdx = idMap.get(toNodeId(edge.callee || edge.to));
+      if (fromIdx === undefined || toIdx === undefined || fromIdx === toIdx) continue;
+      const key = `${fromIdx}>${toIdx}`;
+      if (edgeSet.has(key)) continue;
+      edgeSet.add(key);
+      edges.push([fromIdx, toIdx]);
+    }
+
+    return {
+      nodes,
+      edges,
+      linkCount: nodes.filter((node) => node.parent >= 0).length,
+    };
   }
 
   writeHtmlViewer() {
     const graphData = this.collectTopologyGraphData();
-    const escapedProjectName = escapeHtml(CONFIG.name);
-    const serializedGraphData = JSON.stringify(graphData).replaceAll('<', '\\u003c');
-    const htmlContent = `<!DOCTYPE html>
-<html lang="ko">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Quarkify v${QUARKIFY_VERSION} Explorer - ${escapedProjectName}</title>
-    <style>
-        * { box-sizing: border-box; }
-        :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
-        body { background: #080c14; color: #e5e7eb; height: 100vh; margin: 0; overflow: hidden; }
-        button, input, select { background: #111827; border: 1px solid #334155; border-radius: .5rem; color: inherit; font: inherit; padding: .6rem .75rem; }
-        button { cursor: pointer; } button:hover, button:focus-visible, input:focus-visible, select:focus-visible { border-color: #818cf8; outline: none; }
-        button.active { background: #4f46e5; border-color: #818cf8; }
-        .app { display: grid; grid-template-columns: 19rem 1fr; height: 100%; }
-        .sidebar { background: #0f172a; border-right: 1px solid #1e293b; display: flex; flex-direction: column; gap: 1rem; overflow: auto; padding: 1.25rem; }
-        .title { color: #c084fc; font-size: 1.2rem; margin: 0; } .subtitle, .muted { color: #94a3b8; font-size: .78rem; }
-        .subtitle { margin: .2rem 0 0; } .controls { display: grid; gap: .6rem; } .controls input { width: 100%; }
-        .stats { display: grid; gap: .5rem; grid-template-columns: 1fr 1fr; }
-        .stat, .details { background: #111827; border: 1px solid #1e293b; border-radius: .65rem; padding: .75rem; }
-        .help { background: #111827; border: 1px solid #1e293b; border-radius: .65rem; color: #94a3b8; font-size: .72rem; line-height: 1.5; padding: .75rem; }
-        .help strong { color: #e2e8f0; display: block; margin-bottom: .3rem; }
-        .stat strong { display: block; font-size: 1.05rem; } .stat span { color: #94a3b8; font-size: .72rem; }
-        .details { margin-top: auto; overflow-wrap: anywhere; } .details strong { display: block; margin: .25rem 0; }
-        .workspace { display: grid; grid-template-rows: auto 1fr; min-width: 0; }
-        .toolbar { align-items: center; border-bottom: 1px solid #1e293b; display: flex; gap: .75rem; min-height: 3.5rem; padding: .7rem 1rem; }
-        #breadcrumb { color: #cbd5e1; font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        #graph-container { min-height: 0; position: relative; } canvas { cursor: grab; display: block; height: 100%; width: 100%; } canvas.dragging { cursor: grabbing; }
-        #status { margin-left: auto; white-space: nowrap; }
-        .legend { display: flex; flex-wrap: wrap; gap: .55rem; } .legend span { color: #94a3b8; font-size: .7rem; }
-        .dot { border-radius: 50%; display: inline-block; height: .55rem; margin-right: .25rem; width: .55rem; }
-        @media (max-width: 720px) { .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } .sidebar { border-bottom: 1px solid #1e293b; border-right: 0; max-height: 15rem; } }
-    </style>
-</head>
-<body>
-  <main class="app">
-    <aside class="sidebar">
-        <header>
-            <h1 class="title">Quarkify v${QUARKIFY_VERSION} ⚛️</h1>
-            <p class="subtitle">${escapedProjectName}</p>
-        </header>
-        <div class="stats">
-          <div class="stat"><strong>${graphData.nodes.length}</strong><span>Total nodes</span></div>
-          <div class="stat"><strong>${graphData.linkCount}</strong><span>Total links</span></div>
-        </div>
-        <div class="controls">
-          <label class="muted" for="search">Search all nodes</label>
-          <input id="search" type="search" placeholder="File, class, function…" autocomplete="off">
-          <label class="muted" for="type-filter">Node type</label>
-          <select id="type-filter"><option value="">All types</option></select>
-          <label class="muted" style="display:flex;align-items:center;gap:.45rem;cursor:pointer"><input id="hide-tests" type="checkbox" style="width:auto"> Hide test files</label>
-        </div>
-        <div class="legend" id="legend"></div>
-        <div class="help"><strong>How to read</strong>중앙에서 바깥쪽으로 Project → Directory → File → Class/Function → Statement 순서입니다.<br>선은 부모–자식 포함 관계입니다.<br>클릭: 정보 · 더블클릭: 상세 탐색<br>휠: 확대/축소 · 드래그: 이동</div>
-        <div class="details"><span class="muted">Selected node</span><strong id="node-name">None</strong><span class="muted" id="node-type">Click a node to inspect it.</span><button id="copy-cmd" type="button" style="display:none;margin-top:.5rem;width:100%;font-size:.75rem">Copy quarkify read</button></div>
-    </aside>
-    <section class="workspace">
-      <div class="toolbar"><button id="overview" class="active" type="button">Overview</button><button id="explore" type="button">Explore</button><button id="back" type="button" disabled>← Back</button><button id="zoom-out" type="button" aria-label="Zoom out">−</button><button id="zoom-reset" type="button">100%</button><button id="zoom-in" type="button" aria-label="Zoom in">+</button><span id="breadcrumb">Full topology</span><span id="status" aria-live="polite"></span></div>
-      <div id="graph-container"><canvas id="graph" tabindex="0" role="img" aria-label="Code topology graph"></canvas></div>
-    </section>
-  </main>
-
-    <script>
-        const data = ${serializedGraphData};
-        const colors = { project:'#f8fafc', directory:'#22d3ee', file:'#38bdf8', class:'#a855f7', interface:'#c084fc', struct:'#818cf8', record:'#818cf8', trait:'#c084fc', impl:'#6366f1', mod:'#22d3ee', function:'#f43f5e', field:'#10b981', var:'#34d399', annotation:'#fbbf24', control_stmt:'#64748b', api_call:'#f472b6', condition:'#06b6d4', catch:'#f97316', generic_stmt:'#94a3b8' };
-        const children = Array.from({ length: data.nodes.length }, () => []);
-        const roots = [];
-        data.nodes.forEach((node, index) => node.parent < 0 ? roots.push(index) : children[node.parent].push(index));
-        const canvas = document.getElementById('graph');
-        const context = canvas.getContext('2d');
-        const search = document.getElementById('search');
-        const typeFilter = document.getElementById('type-filter');
-        const hideTests = document.getElementById('hide-tests');
-        const copyCmdBtn = document.getElementById('copy-cmd');
-        const isTestNode = (node) => /(?:^|[/_])(?:tests?|__tests__|specs?)(?:[/_]|$)|\.(?:test|spec)\.|Tests?\.cs|_test\.(?:go|rs)/i.test(node.id + ' ' + node.label);
-        const back = document.getElementById('back');
-        const overviewButton = document.getElementById('overview');
-        const exploreButton = document.getElementById('explore');
-        const breadcrumb = document.getElementById('breadcrumb');
-        const status = document.getElementById('status');
-        const zoomReset = document.getElementById('zoom-reset');
-        let mode = 'overview', focus = roots[0] ?? -1, selected = focus, hits = [], visibleTotal = 0;
-        let scale = 1, offsetX = 0, offsetY = 0, dragStart = null, dragged = false, renderFrame = 0;
-        let overviewXs = null, overviewYs = null;
-        const MAX_VISIBLE = 120;
-        const nodesByType = new Map();
-        data.nodes.forEach((node, index) => { if (!nodesByType.has(node.type)) nodesByType.set(node.type, []); nodesByType.get(node.type).push(index); });
-
-        [...new Set(data.nodes.map((node) => node.type))].sort().forEach((type) => typeFilter.add(new Option(type.replaceAll('_', ' '), type)));
-        search.value = ''; typeFilter.value = '';
-        document.getElementById('legend').innerHTML = ['directory','file','class','function','var','api_call'].map((type) => '<span><i class="dot" style="background:'+colors[type]+'"></i>'+type.replaceAll('_',' ')+'</span>').join('');
-
-        function visibleNodes() {
-          const query = search.value.trim().toLowerCase();
-          const type = typeFilter.value;
-          const global = query || type;
-          const source = global ? data.nodes : (focus < 0 ? roots : [focus, ...children[focus]]);
-          const visible = [];
-          visibleTotal = 0;
-          for (let position = 0; position < source.length; position++) {
-            const index = global ? position : source[position], node = data.nodes[index];
-            if (hideTests.checked && isTestNode(node)) continue;
-            if ((!query || node.label.toLowerCase().includes(query)) && (!type || node.type === type)) {
-              visibleTotal++;
-              if (visible.length < MAX_VISIBLE) visible.push(index);
-            }
-          }
-          return visible;
-        }
-
-        function prepareCanvas() {
-          const rect = canvas.getBoundingClientRect(), ratio = devicePixelRatio || 1;
-          canvas.width = Math.max(1, Math.round(rect.width * ratio)); canvas.height = Math.max(1, Math.round(rect.height * ratio));
-          context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, rect.width, rect.height); hits = [];
-          context.setTransform(ratio*scale, 0, 0, ratio*scale, ratio*offsetX, ratio*offsetY);
-          return rect;
-        }
-
-        function renderOverview() {
-          const rect = prepareCanvas(), total = data.nodes.length;
-          const centerX = rect.width/2, centerY = rect.height/2, radius = Math.max(120, Math.min(rect.width,rect.height)*.44);
-          const xs = new Float32Array(total), ys = new Float32Array(total);
-          const depths = new Uint16Array(total); let maxDepth = 1;
-          for (let index=0; index<total; index++) { const parent=data.nodes[index].parent; depths[index]=parent<0?0:depths[parent]+1; if(depths[index]>maxDepth) maxDepth=depths[index]; }
-          for (let index=0; index<total; index++) { const angle=Math.PI*2*index/total, distance=radius*depths[index]/maxDepth; xs[index]=centerX+Math.cos(angle)*distance; ys[index]=centerY+Math.sin(angle)*distance; }
-          overviewXs=xs; overviewYs=ys;
-          context.strokeStyle='rgba(148,163,184,.16)'; context.lineWidth=.65; context.beginPath();
-          for (let index=0; index<total; index++) {
-            const parent=data.nodes[index].parent; if(parent<0) continue;
-            context.moveTo(xs[parent],ys[parent]); context.lineTo(xs[index],ys[index]);
-            if(index%5000===0) { context.stroke(); context.beginPath(); }
-          }
-          context.stroke();
-          for (const [type,indexes] of nodesByType) { context.fillStyle=colors[type]||colors.generic_stmt; for(const index of indexes) context.fillRect(xs[index]-1,ys[index]-1,2,2); }
-          if (selected>=0) { context.beginPath(); context.arc(xs[selected],ys[selected],7,0,Math.PI*2); context.fillStyle=colors[data.nodes[selected].type]||'#fff'; context.fill(); context.strokeStyle='#fff'; context.stroke(); context.fillStyle='#fff'; context.font='12px system-ui'; context.fillText(data.nodes[selected].label,xs[selected]+10,ys[selected]-8); }
-          back.disabled=true; breadcrumb.textContent='Full topology'; status.textContent=total+' nodes · '+data.linkCount+' links';
-        }
-
-        function renderExplore() {
-          let visible = visibleNodes();
-          const rect = prepareCanvas();
-          const rowCapacity = Math.max(1, Math.floor((rect.height - 40) / 46));
-          const columnCapacity = Math.max(1, Math.floor((rect.width - 250) / 210));
-          visible = visible.slice(0, rowCapacity * columnCapacity + 1);
-          const centered = focus >= 0 && visible.includes(focus) && !search.value && !typeFilter.value;
-          const others = centered ? visible.filter((index) => index !== focus) : visible;
-          const positions = new Map();
-          if (centered) positions.set(focus, { x: 90, y: rect.height / 2 });
-          const rows = rowCapacity;
-          const columns = Math.max(1, Math.ceil(others.length / rows));
-          others.forEach((index, position) => positions.set(index, {
-            x: centered ? 280 + Math.floor(position / rows) * Math.max(210, (rect.width - 320) / columns) : 40 + Math.floor(position / rows) * 230,
-            y: 30 + (position % rows) * 46,
-          }));
-          if (centered) {
-            context.strokeStyle = 'rgba(148,163,184,.25)'; context.lineWidth = 1;
-            for (const index of others) { const point = positions.get(index); context.beginPath(); context.moveTo(102, rect.height/2); context.lineTo(point.x-12, point.y); context.stroke(); }
-          }
-          for (const index of visible) {
-            const node = data.nodes[index], point = positions.get(index); if (!point) continue;
-            const radius = index === selected ? 11 : 8;
-            context.beginPath(); context.arc(point.x, point.y, radius, 0, Math.PI*2); context.fillStyle = colors[node.type] || colors.generic_stmt; context.fill();
-            if (index === selected) { context.strokeStyle = '#fff'; context.lineWidth = 2; context.stroke(); }
-            context.fillStyle = '#e2e8f0'; context.font = (index === focus ? '600 ' : '') + '12px system-ui'; context.textAlign = 'left';
-            context.fillText(node.label.length > 30 ? node.label.slice(0,29)+'…' : node.label, point.x + 14, point.y + 4);
-            hits.push({ index, x: point.x, y: point.y, radius: 14 });
-          }
-          status.textContent = visible.length < visibleTotal ? 'Showing '+visible.length+' of '+visibleTotal+' nodes — refine the search.' : visibleTotal+' nodes shown';
-          back.disabled = focus < 0 || data.nodes[focus].parent < 0; breadcrumb.textContent = focus < 0 ? 'Project' : data.nodes[focus].id.replace(/^(quark|directory|project)::/,'').replaceAll('/', ' › ');
-        }
-
-        function render() {
-          overviewButton.classList.toggle('active',mode==='overview'); exploreButton.classList.toggle('active',mode==='explore');
-          zoomReset.textContent=Math.round(scale*100)+'%';
-          mode === 'overview' ? renderOverview() : renderExplore();
-        }
-
-        function scheduleRender() { if(!renderFrame) renderFrame=requestAnimationFrame(()=>{renderFrame=0;render();}); }
-
-        function screenPoint(event) {
-          const rect=canvas.getBoundingClientRect();
-          return { x:(event.clientX-rect.left-offsetX)/scale, y:(event.clientY-rect.top-offsetY)/scale, screenX:event.clientX-rect.left, screenY:event.clientY-rect.top };
-        }
-
-        function zoomTo(nextScale, x=canvas.clientWidth/2, y=canvas.clientHeight/2) {
-          nextScale=Math.min(8,Math.max(.25,nextScale));
-          const worldX=(x-offsetX)/scale, worldY=(y-offsetY)/scale;
-          offsetX=x-worldX*nextScale; offsetY=y-worldY*nextScale; scale=nextScale; scheduleRender();
-        }
-
-        function resetView() { scale=1; offsetX=0; offsetY=0; render(); }
-
-        function showDetails(index) {
-          selected=index; const node=data.nodes[index];
-          document.getElementById('node-name').textContent=node.label;
-          const parts = [node.type.replaceAll('_',' '), children[index].length+' children'];
-          if (node.loc) parts.push(node.loc);
-          if (node.callsCount) parts.push('calls '+node.callsCount);
-          if (node.calledByCount) parts.push('called_by '+node.calledByCount);
-          parts.push(node.id.replace('quark::',''));
-          document.getElementById('node-type').textContent=parts.join(' · ');
-          if (node.type === 'function' || node.type === 'class' || node.type === 'record' || node.type === 'struct' || node.type === 'trait' || node.type === 'interface') {
-            copyCmdBtn.style.display = 'block';
-            copyCmdBtn.dataset.cmd = 'quarkify read ' + node.label;
-            copyCmdBtn.textContent = 'Copy: quarkify read ' + node.label;
-          } else {
-            copyCmdBtn.style.display = 'none';
-          }
-        }
-        hideTests.addEventListener('change', () => { mode = 'explore'; render(); });
-        copyCmdBtn.addEventListener('click', () => {
-          const cmd = copyCmdBtn.dataset.cmd || '';
-          if (navigator.clipboard && cmd) navigator.clipboard.writeText(cmd).then(() => { copyCmdBtn.textContent = 'Copied!'; });
-        });
-
-        function choose(index) {
-          showDetails(index); const node=data.nodes[index];
-          if (children[index].length) { focus=index; search.value=''; typeFilter.value=''; }
-          render();
-        }
-        canvas.addEventListener('click', (event) => {
-          if(dragged) return; const rect=canvas.getBoundingClientRect(), point=screenPoint(event), x=point.x, y=point.y;
-          if (mode==='overview') {
-            let angle=Math.atan2(y-rect.height/2,x-rect.width/2); if(angle<0) angle+=Math.PI*2;
-            const center=Math.round(angle*data.nodes.length/(Math.PI*2))%data.nodes.length, span=Math.min(1500,data.nodes.length-1);
-            let nearest=-1, distance=Infinity;
-            for(let delta=-span;delta<=span;delta++) { const index=(center+delta+data.nodes.length)%data.nodes.length, next=Math.hypot(overviewXs[index]-x,overviewYs[index]-y); if(next<distance){distance=next;nearest=index;} }
-            for(const index of roots){const next=Math.hypot(overviewXs[index]-x,overviewYs[index]-y);if(next<distance){distance=next;nearest=index;}}
-            if(nearest>=0&&distance<=Math.max(16/scale,4)){showDetails(nearest);render();} return;
-          }
-          let hit=null, distance=Infinity; for(const item of hits){const next=Math.hypot(item.x-x,item.y-y);if(next<=item.radius&&next<distance){hit=item;distance=next;}} if(hit) choose(hit.index);
-        });
-        canvas.addEventListener('dblclick', () => { if(mode==='overview'&&selected>=0) { focus=selected; mode='explore'; render(); } });
-        canvas.addEventListener('wheel',(event)=>{event.preventDefault();const point=screenPoint(event);zoomTo(scale*(event.deltaY<0?1.2:1/1.2),point.screenX,point.screenY);},{passive:false});
-        canvas.addEventListener('mousedown',(event)=>{dragStart={x:event.clientX-offsetX,y:event.clientY-offsetY};dragged=false;canvas.classList.add('dragging');});
-        window.addEventListener('mousemove',(event)=>{if(!dragStart)return;const nextX=event.clientX-dragStart.x,nextY=event.clientY-dragStart.y;if(Math.hypot(nextX-offsetX,nextY-offsetY)>3)dragged=true;offsetX=nextX;offsetY=nextY;scheduleRender();});
-        window.addEventListener('mouseup',()=>{dragStart=null;canvas.classList.remove('dragging');setTimeout(()=>{dragged=false;},0);});
-        canvas.addEventListener('keydown', (event) => { if (!hits.length) return; let position = Math.max(0, hits.findIndex((item) => item.index === selected)); if (event.key === 'ArrowDown' || event.key === 'ArrowRight') position = (position+1)%hits.length; else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') position = (position-1+hits.length)%hits.length; else if (event.key === 'Enter') return choose(hits[position].index); else return; event.preventDefault(); selected = hits[position].index; render(); });
-        back.addEventListener('click', () => { if (focus < 0) return; focus=data.nodes[focus].parent; selected=focus; render(); });
-        overviewButton.addEventListener('click',()=>{mode='overview';render();}); exploreButton.addEventListener('click',()=>{mode='explore';render();});
-        document.getElementById('zoom-in').addEventListener('click',()=>zoomTo(scale*1.25)); document.getElementById('zoom-out').addEventListener('click',()=>zoomTo(scale/1.25)); zoomReset.addEventListener('click',resetView);
-        search.addEventListener('input',()=>{mode='explore';render();}); typeFilter.addEventListener('change',()=>{mode='explore';render();}); new ResizeObserver(render).observe(canvas.parentElement); render();
-    </script>
-</body>
-</html>`;
+    const htmlContent = renderHtmlViewer(graphData, {
+      projectName: CONFIG.name,
+      version: QUARKIFY_VERSION,
+      escapeHtml,
+    });
     const outPath = path.join(this.outputDir, 'index.html');
     fs.writeFileSync(outPath, htmlContent, 'utf-8');
     console.log(`[+] 인터랙티브 HTML 뷰어 빌드 완료: ${outPath}`);

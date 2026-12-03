@@ -93,22 +93,23 @@ test('generated HTML viewer is offline and limits graph rendering', async () => 
     assert.doesNotMatch(html, new RegExp(String.raw`<script\s+src=["']https?://`, 'i'));
     assert.doesNotMatch(html, /cdn\.tailwindcss\.com|d3js\.org/i);
     assert.match(html, /<canvas id="graph"/);
-    assert.match(html, /id="overview" class="active"/);
-    assert.match(html, /id="explore"/);
-    assert.match(html, /function renderOverview\(\)/);
-    assert.match(html, /function renderExplore\(\)/);
-    assert.match(html, /const depths = new Uint16Array/);
+    assert.match(html, /id="mode-drill" class="active"/);
+    assert.match(html, /id="mode-hop"/);
+    assert.match(html, /id="scope-prod"/);
+    assert.match(html, /id="scope-tests"/);
+    assert.match(html, /id="related-tests"/);
+    assert.match(html, /function renderDrillDown\(\)/);
+    assert.match(html, /function renderCallHop\(\)/);
     assert.match(html, /id="zoom-in"/);
     assert.match(html, /How to read/);
     assert.match(html, /addEventListener\('wheel'/);
-    assert.match(html, /let nearest=-1, distance=Infinity/);
-    assert.match(html, /const MAX_VISIBLE = 120/);
+    assert.match(html, /const MAX_RING_NODES = 48/);
     assert.match(html, /"parent":-1/);
     assert.match(html, /"type":"project"/);
-    assert.match(html, /<strong>\d+<\/strong><span>Total nodes/);
+    assert.match(html, /id="stat-nodes"/);
+    assert.match(html, /id="stat-edges"/);
     assert.doesNotMatch(html, /\$\{graphData\./);
-    assert.match(html, /search\.value = ''; typeFilter\.value = ''/);
-    assert.match(html, /const global = query \|\| type/);
+    assert.match(html, /const isFiltering = Boolean\(query \|\| tFilter\)/);
     assert.doesNotMatch(html, /createElementNS|<svg/);
     assert.doesNotMatch(html, /class="[^"]*(?:w-screen|h-screen|grid-cols-2)[^"]*"/);
   });
@@ -489,5 +490,60 @@ test('explicit sourceFiles cannot escape srcDir through a symlink', async (t) =>
 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr || result.stdout, /outside srcDir/i);
+  });
+});
+
+test('generated HTML viewer separates test nodes, embeds call edges, and omits low-level statement noise', async () => {
+  await withTempWorkspace(async (tmp) => {
+    const srcDir = path.join(tmp, 'repo');
+    const outDir = path.join(tmp, 'out');
+    const configPath = path.join(tmp, 'config.mjs');
+
+    await mkdir(path.join(srcDir, 'src'), { recursive: true });
+    await mkdir(path.join(srcDir, 'test'), { recursive: true });
+    await writeFile(path.join(srcDir, 'src', 'core.js'), [
+      'export function helperCore() {',
+      '  const localTemp = 42;',
+      '  return localTemp;',
+      '}',
+      'export function entryFlow() {',
+      '  return helperCore();',
+      '}',
+    ].join('\n'), 'utf8');
+    await writeFile(path.join(srcDir, 'test', 'core.test.js'), [
+      "import { entryFlow } from '../src/core.js';",
+      'export function testEntry() {',
+      '  return entryFlow();',
+      '}',
+    ].join('\n'), 'utf8');
+
+    await writeConfig(configPath, `{
+      name: 'radial-viewer-test',
+      srcDir: ${JSON.stringify(srcDir)},
+      outDir: ${JSON.stringify(outDir)},
+      sourceFiles: ['src/core.js', 'test/core.test.js'],
+      perfData: {},
+      guessRole() { return 'general'; },
+    }`);
+
+    const result = runQuarkify(configPath, ['--allow-executable-config', '--depth', 'stmt']);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+
+    const html = await readFile(path.join(outDir, 'index.html'), 'utf8');
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scripts.length, 1);
+    const dataMatch = scripts[0][1].match(/\bconst data = (.+);\r?\n/);
+    assert.ok(dataMatch);
+    const data = JSON.parse(dataMatch[1]);
+
+    const helperNode = data.nodes.find((n) => n.label === 'helperCore' && n.type === 'function');
+    const entryNode = data.nodes.find((n) => n.label === 'entryFlow' && n.type === 'function');
+    const testFnNode = data.nodes.find((n) => n.label === 'testEntry' && n.type === 'function');
+    assert.ok(helperNode && entryNode && testFnNode);
+    assert.ok(!helperNode.test);
+    assert.equal(testFnNode.test, 1);
+
+    assert.equal(data.nodes.some((n) => n.type === 'generic_stmt' || n.type === 'var'), false);
+    assert.ok(Array.isArray(data.edges) && data.edges.length >= 2);
   });
 });

@@ -30,17 +30,29 @@ async function symlinksSupported(dir) {
   const link = path.join(dir, 'sym-link');
   await mkdir(target, { recursive: true });
   try {
-    await symlink('sym-target', link, process.platform === 'win32' ? 'junction' : 'dir');
-    return true;
+    await symlink('sym-target', link, 'dir');
+    return { supported: true, relative: true };
   } catch (err) {
-    if (err.code === 'EPERM' || err.code === 'EACCES') return false;
+    if (err.code === 'EPERM' || err.code === 'EACCES') {
+      if (process.platform === 'win32') {
+        try {
+          await symlink('sym-target', link, 'junction');
+          return { supported: true, relative: false };
+        } catch (junctionErr) {
+          if (junctionErr.code === 'EPERM' || junctionErr.code === 'EACCES') return { supported: false, relative: false };
+          throw junctionErr;
+        }
+      }
+      return { supported: false, relative: false };
+    }
     throw err;
   }
 }
 
 test('mirrors are real relative symlinks and calls/called_by + _axon build call graph', async (t) => {
   await withTempWorkspace(async (workspace) => {
-    if (!(await symlinksSupported(workspace))) {
+    const symlinkCap = await symlinksSupported(workspace);
+    if (!symlinkCap.supported) {
       t.skip('symlink creation is unavailable in this environment');
       return;
     }
@@ -98,7 +110,9 @@ test('mirrors are real relative symlinks and calls/called_by + _axon build call 
     const mirrorLink = path.join(roleDir, 'file__app.js_fn__entryController');
     assert.equal((await lstat(mirrorLink)).isSymbolicLink(), true);
     const mirrorRawTarget = await readlink(mirrorLink);
-    assert.equal(path.isAbsolute(mirrorRawTarget), false);
+    if (symlinkCap.relative) {
+      assert.equal(path.isAbsolute(mirrorRawTarget), false);
+    }
     assert.equal(
       await realpath(mirrorLink),
       await realpath(path.join(outDir, 'quark', 'file__app.js', 'fn__entryController')),
