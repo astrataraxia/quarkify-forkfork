@@ -16,7 +16,7 @@
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat, symlink } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -24,6 +24,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { analyze, discoverSourceFiles } from '../skills/analyze/scripts/analyze.mjs';
 import { computeEngineHash } from '../src/engine-hash.mjs';
+import {
+  computeBlastRadius,
+  computeCrossModuleBridges,
+  computeFocusSet,
+  computeGraphDelta,
+  computePageRank,
+  findShortestPath,
+  isEntrypointFile,
+  isTestFile,
+} from '../src/graph-analytics.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +49,10 @@ Usage:
   quarkify map [--top N] [--include-tests] [--dir <path>] [--no-sync]
   quarkify find <query> [--kind <k>] [--role <r>] [--limit N] [--dir <path>] [--no-sync]
   quarkify refs <symbol> [--dir <path>] [--no-sync]
+  quarkify blast <symbol> [--depth N] [--direction reverse|forward|both] [--include-ambiguous] [--dir <path>] [--no-sync]
+  quarkify path <fromSymbol> <toSymbol> [--depth N] [--undirected] [--include-ambiguous] [--dir <path>] [--no-sync]
+  quarkify focus <query> [--budget N] [--depth N] [--include-tests] [--include-ambiguous] [--dir <path>] [--no-sync]
+  quarkify delta [baseRef] [--base <ref>] [--include-ambiguous] [--dir <path>] [--no-sync]
   quarkify role [roleName] [--limit N] [--dir <path>] [--no-sync]
   quarkify read <symbol|file:Lstart-end> [--context N] [--dir <path>] [--no-sync]
   quarkify open [dir] [--print] [--no-sync]
@@ -47,7 +61,7 @@ Usage:
   quarkify help
 
 Notes:
-  - Query commands (map/find/refs/role/read/open) auto-sync .quarkify/ incrementally unless --no-sync is passed.
+  - Query commands (map/find/refs/blast/path/focus/delta/role/read/open) auto-sync .quarkify/ incrementally unless --no-sync is passed.
   - All artifacts stay inside <projectRoot>/.quarkify/ (auto-gitignored via .quarkify/.gitignore).`);
 }
 
@@ -69,6 +83,11 @@ function parseFlags(argv) {
     targets: null,
     home: null,
     uninstall: false,
+    direction: 'reverse',
+    budget: 8,
+    undirected: false,
+    includeAmbiguous: true,
+    base: null,
   };
   const positional = [];
 
@@ -81,6 +100,9 @@ function parseFlags(argv) {
     if (arg === '--print') { flags.print = true; continue; }
     if (arg === '--include-tests') { flags.includeTests = true; continue; }
     if (arg === '--uninstall') { flags.uninstall = true; continue; }
+    if (arg === '--undirected') { flags.undirected = true; continue; }
+    if (arg === '--include-ambiguous') { flags.includeAmbiguous = true; continue; }
+    if (arg === '--exact-only') { flags.includeAmbiguous = false; continue; }
     if (arg === '--dir' && argv[i + 1]) { flags.dir = argv[++i]; continue; }
     if (arg.startsWith('--dir=')) { flags.dir = arg.slice(6); continue; }
     if (arg === '--depth' && argv[i + 1]) { flags.depth = argv[++i]; continue; }
@@ -99,6 +121,12 @@ function parseFlags(argv) {
     if (arg.startsWith('--targets=')) { flags.targets = arg.slice(10); continue; }
     if (arg === '--home' && argv[i + 1]) { flags.home = argv[++i]; continue; }
     if (arg.startsWith('--home=')) { flags.home = arg.slice(7); continue; }
+    if (arg === '--direction' && argv[i + 1]) { flags.direction = argv[++i]; continue; }
+    if (arg.startsWith('--direction=')) { flags.direction = arg.slice(12); continue; }
+    if (arg === '--budget' && argv[i + 1]) { flags.budget = Math.max(1, Number.parseInt(argv[++i], 10) || 8); continue; }
+    if (arg.startsWith('--budget=')) { flags.budget = Math.max(1, Number.parseInt(arg.slice(9), 10) || 8); continue; }
+    if (arg === '--base' && argv[i + 1]) { flags.base = argv[++i]; continue; }
+    if (arg.startsWith('--base=')) { flags.base = arg.slice(7); continue; }
     if (arg.startsWith('--')) {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -247,32 +275,16 @@ async function cmdSync(positional, flags) {
   }
 }
 
-function isTestFile(relPath) {
-  return /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|Tests?\.cs$|_test\.(?:go|rs)$/i.test(relPath);
-}
-
-function isEntrypointFile(relPath) {
-  const base = path.basename(relPath).toLowerCase();
-  return (
-    base === 'program.cs' ||
-    base === 'main.go' ||
-    base === 'main.rs' ||
-    base === 'lib.rs' ||
-    base.endsWith('endpoints.cs') ||
-    base.endsWith('.cshtml.cs') ||
-    /^route\.(?:ts|tsx|js|jsx|mjs)$/.test(base) ||
-    /^(?:page|layout|main|app|server)\.(?:ts|tsx|js|jsx|mjs|py|rb|cs|go|rs)$/.test(base)
-  );
-}
-
 async function cmdMap(positional, flags) {
   const root = await resolveProjectRoot(flags.dir || positional[0]);
   const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
   const allSymbols = await loadSymbols(info.symbols);
+  const graph = await loadGraphEdges(info.graph);
 
   const prodSymbols = allSymbols.filter((s) => !isTestFile(s.file));
   const testSymbols = allSymbols.filter((s) => isTestFile(s.file));
-  const symbols = flags.includeTests || prodSymbols.length === 0 ? allSymbols : prodSymbols;
+  const includeTestsInScope = flags.includeTests || prodSymbols.length === 0;
+  const symbols = includeTestsInScope ? allSymbols : prodSymbols;
 
   const allFiles = new Set(allSymbols.map((s) => s.file));
   const prodFiles = new Set(prodSymbols.map((s) => s.file));
@@ -355,6 +367,34 @@ async function cmdMap(positional, flags) {
     for (const [file, names] of entryList) {
       const uniq = [...new Set(names)].slice(0, 5);
       console.log(`- ${file}: ${uniq.join(', ')}${names.length > 5 ? ', ...' : ''}`);
+    }
+  }
+
+  if (graph) {
+    const pageRank = computePageRank(allSymbols, graph, { includeTests: includeTestsInScope });
+    const topFlow = [...symbols]
+      .filter((s) => (s.calledBy > 0 || s.calls > 0) && pageRank.has(s.quarkPath))
+      .sort((a, b) => (pageRank.get(b.quarkPath) || 0) - (pageRank.get(a.quarkPath) || 0) || b.calledBy - a.calledBy)
+      .slice(0, flags.top);
+    if (topFlow.length) {
+      console.log(`\n## Top Flow Hubs (PageRank)`);
+      for (const s of topFlow) {
+        const pr = (pageRank.get(s.quarkPath) || 0).toFixed(4);
+        console.log(`- ${formatSymbolLine(s)} | pr:${pr}`);
+      }
+    }
+
+    const bridges = computeCrossModuleBridges(allSymbols, graph, { includeTests: includeTestsInScope }).slice(
+      0,
+      Math.min(flags.top, 8),
+    );
+    if (bridges.length) {
+      console.log(`\n## Cross-Module Bridges`);
+      for (const b of bridges) {
+        const inLabel = b.inDirs.length ? b.inDirs.slice(0, 3).join(',') : '-';
+        const outLabel = b.outDirs.length ? b.outDirs.slice(0, 3).join(',') : '-';
+        console.log(`- ${formatSymbolLine(b.sym)} | modules: [${inLabel}] -> (${b.ownDir}) -> [${outLabel}]`);
+      }
     }
   }
 
@@ -463,7 +503,7 @@ async function loadGraphEdges(graphPath) {
       if (!incoming.has(edge.to)) incoming.set(edge.to, []);
       incoming.get(edge.to).push({ target: edge.from, ambiguous: Boolean(edge.ambiguous) });
     }
-    return { outgoing, incoming };
+    return { outgoing, incoming, edges: parsed.edges };
   } catch {
     return null;
   }
@@ -528,6 +568,355 @@ async function cmdRefs(positional, flags) {
   }
   if (matches.length > shown.length) {
     console.log(`(${matches.length - shown.length} more matching symbols omitted; qualify as Container.Name to narrow.)`);
+  }
+}
+
+function parseNumericDepth(rawDepth, defaultDepth) {
+  if (rawDepth === null || rawDepth === undefined) return defaultDepth;
+  const parsed = Number.parseInt(String(rawDepth), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    throw new Error(`Invalid --depth value "${rawDepth}" (expected positive integer >= 1)`);
+  }
+  return parsed;
+}
+
+async function cmdBlast(positional, flags) {
+  const query = positional[0];
+  if (!query) throw new Error('Usage: quarkify blast <symbol> [--depth N] [--direction reverse|forward|both] [--include-ambiguous]');
+  const direction = String(flags.direction || 'reverse').toLowerCase();
+  if (!['reverse', 'forward', 'both'].includes(direction)) {
+    throw new Error(`Invalid --direction "${direction}" (expected reverse, forward, or both)`);
+  }
+  const maxDepth = parseNumericDepth(flags.depth, 3);
+  const root = await resolveProjectRoot(flags.dir);
+  const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
+  const symbols = await loadSymbols(info.symbols);
+  const graph = await loadGraphEdges(info.graph);
+  if (!graph) throw new Error('graph.json is missing; run `quarkify sync` first.');
+
+  const matches = matchSymbols(symbols, query);
+  if (matches.length === 0) {
+    console.log(`No symbol matched "${query}".`);
+    return;
+  }
+
+  const seeds = matches.slice(0, 5);
+  const res = computeBlastRadius(seeds, symbols, graph, {
+    maxDepth,
+    direction,
+    includeAmbiguous: flags.includeAmbiguous,
+  });
+
+  console.log(`# Quarkify Blast: ${query} (direction: ${direction}, depth: <=${maxDepth})`);
+  console.log(`Seeds (${seeds.length}${matches.length > seeds.length ? ` of ${matches.length}` : ''}):`);
+  for (const s of seeds) console.log(`- ${formatSymbolLine(s)}`);
+  console.log(
+    `\nSummary: ${res.totalImpacted} impacted symbol(s) across ${res.impactedFiles.length} file(s) | Entrypoints: ${res.impactedEntrypoints.length} | Tests: ${res.impactedTests.length}`,
+  );
+
+  if (res.impactedEntrypoints.length) {
+    console.log(`\n## Impacted Entrypoints (${res.impactedEntrypoints.length})`);
+    for (const item of res.impactedEntrypoints.slice(0, 15)) {
+      console.log(`- [hop ${item.hop}] ${formatSymbolLine(item.sym)} (via ${item.via})`);
+    }
+  }
+
+  if (res.impactedTests.length) {
+    console.log(`\n## Impacted Tests (${res.impactedTests.length} — recommended to run)`);
+    for (const item of res.impactedTests.slice(0, 20)) {
+      console.log(`- [hop ${item.hop}] ${item.sym.file}:${item.sym.lines} | ${item.sym.qualifiedName} (via ${item.via})`);
+    }
+  }
+
+  if (res.totalImpacted === 0) {
+    console.log('\nNo impacted symbols found within the requested depth.');
+    return;
+  }
+
+  console.log('\n## By Hop');
+  for (let h = 1; h <= maxDepth; h++) {
+    const list = res.hops.get(h);
+    if (!list || list.length === 0) continue;
+    console.log(`### Hop ${h} (${list.length})`);
+    const shown = list.slice(0, flags.limit);
+    for (const item of shown) {
+      const arrow = item.dir === 'callee' ? '->' : '<-';
+      const amb = item.ambiguous ? ' [ambiguous]' : '';
+      console.log(`- ${arrow} ${item.sym.file}:${item.sym.lines} | ${item.sym.qualifiedName} | ${item.sym.role} (via ${item.via})${amb}`);
+    }
+    if (list.length > shown.length) {
+      console.log(`  (${list.length - shown.length} more at hop ${h} omitted; pass --limit to show more)`);
+    }
+  }
+}
+
+async function cmdPath(positional, flags) {
+  const fromQuery = positional[0];
+  const toQuery = positional[1];
+  if (!fromQuery || !toQuery) {
+    throw new Error('Usage: quarkify path <fromSymbol> <toSymbol> [--depth N] [--undirected] [--include-ambiguous]');
+  }
+  const maxDepth = parseNumericDepth(flags.depth, 8);
+  const root = await resolveProjectRoot(flags.dir);
+  const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
+  const symbols = await loadSymbols(info.symbols);
+  const graph = await loadGraphEdges(info.graph);
+  if (!graph) throw new Error('graph.json is missing; run `quarkify sync` first.');
+
+  const fromMatches = matchSymbols(symbols, fromQuery);
+  if (fromMatches.length === 0) {
+    console.log(`No symbol matched start "${fromQuery}".`);
+    return;
+  }
+  const toMatches = matchSymbols(symbols, toQuery);
+  if (toMatches.length === 0) {
+    console.log(`No symbol matched target "${toQuery}".`);
+    return;
+  }
+
+  const res = findShortestPath(fromMatches.slice(0, 10), toMatches.slice(0, 10), symbols, graph, {
+    maxDepth,
+    undirected: flags.undirected,
+    includeAmbiguous: flags.includeAmbiguous,
+  });
+
+  const printChain = (chain) => {
+    for (let i = 0; i < chain.length; i++) {
+      const step = chain[i];
+      const prefix = i === 0 ? '  [start]' : `  ${step.dir} [hop ${i}]`;
+      const amb = step.ambiguous ? ' [ambiguous]' : '';
+      if (step.sym) {
+        console.log(`${prefix} ${step.sym.qualifiedName} (${step.sym.file}:${step.sym.lines}, ${step.sym.role})${amb}`);
+      } else {
+        console.log(`${prefix} ${step.id}${amb}`);
+      }
+    }
+  };
+
+  console.log(`# Quarkify Path: ${fromQuery} -> ${toQuery} (mode: ${res.mode}, maxDepth: ${maxDepth})`);
+  if (res.found && res.path) {
+    console.log(`Shortest path (${res.path.length - 1} hop(s)):`);
+    printChain(res.path);
+    return;
+  }
+
+  console.log(`No ${res.mode} path found within ${maxDepth} hop(s).`);
+  if (res.reversePath) {
+    console.log(`\nNote: A reverse directed path exists (${toQuery} -> ${fromQuery}, ${res.reversePath.length - 1} hop(s)):`);
+    printChain(res.reversePath);
+  } else if (!flags.undirected) {
+    console.log('Tip: Pass --undirected to check shared callers/callees, or --depth <N> to search deeper.');
+  }
+}
+
+async function cmdFocus(positional, flags) {
+  const query = positional[0];
+  if (!query) throw new Error('Usage: quarkify focus <query> [--budget N] [--depth N] [--include-tests] [--include-ambiguous]');
+  const maxDepth = parseNumericDepth(flags.depth, 2);
+  const root = await resolveProjectRoot(flags.dir);
+  const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
+  const symbols = await loadSymbols(info.symbols);
+  const graph = await loadGraphEdges(info.graph);
+  if (!graph) throw new Error('graph.json is missing; run `quarkify sync` first.');
+
+  const matches = matchSymbols(symbols, query);
+  if (matches.length === 0) {
+    console.log(`No symbol matched "${query}".`);
+    return;
+  }
+
+  const res = computeFocusSet(matches.slice(0, 5), symbols, graph, {
+    budget: flags.budget,
+    maxDepth,
+    includeTests: flags.includeTests,
+    includeAmbiguous: flags.includeAmbiguous,
+  });
+
+  console.log(`# Quarkify Focus: ${query} (budget: ${res.budget}, depth: <=${res.maxDepth})`);
+  console.log(
+    `Minimal Read Set: ${res.selected.length}/${res.totalCandidates} candidate(s) across ${res.uniqueFiles} file(s), ~${res.totalLines} lines total`,
+  );
+  console.log('\n## Read Order');
+  res.selected.forEach((item, idx) => {
+    const s = item.sym;
+    console.log(
+      `${idx + 1}. [${item.reason}] ${s.file}:${s.lines} (${item.lineCount}L) | ${s.qualifiedName} | ${s.kind} | ${s.role} | calls:${s.calls} calledBy:${s.calledBy}`,
+    );
+  });
+
+  console.log('\n## Quick Read Commands');
+  for (const item of res.selected.slice(0, 5)) {
+    console.log(`  quarkify read ${item.sym.file}:${item.sym.lines} --no-sync`);
+  }
+}
+
+const DELTA_SUPPORTED_EXTENSIONS = new Set([
+  '.cc', '.cpp', '.cs', '.cu', '.cuh', '.cxx', '.go', '.h', '.hpp', '.java', '.js', '.jsx',
+  '.cjs', '.m', '.metal', '.mjs', '.mm', '.ptx', '.py', '.rb', '.rs', '.ts', '.tsx', '.zig',
+]);
+
+function runGit(root, args) {
+  return spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+async function loadOrBuildGitSnapshot(root, outputDir, commitSha, engineHash) {
+  const snapshotsDir = path.join(outputDir, 'snapshots');
+  const snapPath = path.join(snapshotsDir, `${commitSha}.json`);
+
+  if (fs.existsSync(snapPath)) {
+    try {
+      const cached = JSON.parse(await readFile(snapPath, 'utf8'));
+      if (cached && cached.version === 1 && cached.engineHash === engineHash && Array.isArray(cached.symbols) && Array.isArray(cached.edges)) {
+        return { snapshot: cached, fromCache: true };
+      }
+    } catch {}
+  }
+
+  const listRes = runGit(root, ['ls-tree', '-r', '--name-only', commitSha]);
+  if (listRes.status !== 0) {
+    throw new Error(`Failed to list files at ${commitSha}: ${(listRes.stderr || '').trim()}`);
+  }
+  const trackedFiles = listRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((rel) => rel && DELTA_SUPPORTED_EXTENSIONS.has(path.posix.extname(rel)));
+
+  if (trackedFiles.length === 0) {
+    const emptySnap = { version: 1, engineHash, commit: commitSha, symbols: [], edges: [] };
+    await mkdir(snapshotsDir, { recursive: true });
+    await writeFile(snapPath, JSON.stringify(emptySnap), 'utf8');
+    return { snapshot: emptySnap, fromCache: false };
+  }
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'quarkify-delta-'));
+  try {
+    for (const rel of trackedFiles) {
+      const showRes = spawnSync('git', ['show', `${commitSha}:${rel}`], {
+        cwd: root,
+        encoding: null,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+      if (showRes.status !== 0 || !showRes.stdout) continue;
+      const dest = path.join(tmpDir, rel.split('/').join(path.sep));
+      await mkdir(path.dirname(dest), { recursive: true });
+      await writeFile(dest, showRes.stdout);
+    }
+
+    const baseInfo = await analyze(tmpDir, { indexOnly: true, quiet: true });
+    if (!baseInfo) {
+      throw new Error(`Failed to analyze baseline commit ${commitSha}`);
+    }
+    const baseSymbols = await loadSymbols(baseInfo.symbols);
+    const baseGraph = await loadGraphEdges(path.join(baseInfo.outputDir, 'graph.json'));
+    const snapshot = {
+      version: 1,
+      engineHash,
+      commit: commitSha,
+      symbols: baseSymbols,
+      edges: baseGraph?.edges || [],
+    };
+    await mkdir(snapshotsDir, { recursive: true });
+    await writeFile(snapPath, JSON.stringify(snapshot), 'utf8');
+    return { snapshot, fromCache: false };
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function cmdDelta(positional, flags) {
+  const baseRef = flags.base || positional[0] || 'HEAD';
+  const root = await resolveProjectRoot(flags.dir);
+
+  const revRes = runGit(root, ['rev-parse', '--verify', baseRef]);
+  if (revRes.status !== 0) {
+    throw new Error(`Could not resolve git baseline "${baseRef}" in ${root}: ${(revRes.stderr || 'not a git repository').trim()}`);
+  }
+  const commitSha = revRes.stdout.trim();
+  const shortSha = commitSha.slice(0, 8);
+
+  const info = await ensureIndex(root, { noSync: flags.noSync, quiet: true });
+  const engineHash = await getEngineHash();
+  const { snapshot: beforeSnap, fromCache } = await loadOrBuildGitSnapshot(root, info.outputDir, commitSha, engineHash);
+
+  const currentSymbols = await loadSymbols(info.symbols);
+  const currentGraph = await loadGraphEdges(info.graph);
+  const afterSnap = { symbols: currentSymbols, edges: currentGraph?.edges || [] };
+
+  const delta = computeGraphDelta(beforeSnap, afterSnap, { includeAmbiguous: flags.includeAmbiguous });
+
+  console.log(`# Quarkify Delta: ${baseRef} (${shortSha}) -> working tree${fromCache ? ' [cached baseline]' : ''}`);
+  console.log(
+    `Summary: +${delta.addedEdges.length} / -${delta.removedEdges.length} edges | ${delta.couplingChanges.length} coupling change(s) | +${delta.addedSymbols.length} / -${delta.removedSymbols.length} symbols`,
+  );
+
+  if (!delta.hasStructuralChange) {
+    console.log('\nNo structural connection changes detected.');
+    return;
+  }
+
+  if (delta.addedEdges.length) {
+    console.log(`\n## Added Connections (+${delta.addedEdges.length})`);
+    for (const e of delta.addedEdges.slice(0, flags.limit)) {
+      const tag = e.crossModule ? ' [cross-module]' : '';
+      console.log(`- + ${e.fromSym.qualifiedName} (${e.fromSym.file}:${e.fromSym.lines}) -> ${e.toSym.qualifiedName} (${e.toSym.file}:${e.toSym.lines})${tag}`);
+    }
+  }
+
+  if (delta.removedEdges.length) {
+    console.log(`\n## Removed Connections (-${delta.removedEdges.length})`);
+    for (const e of delta.removedEdges.slice(0, flags.limit)) {
+      const tag = e.crossModule ? ' [cross-module]' : '';
+      console.log(`- - ${e.fromSym.qualifiedName} (${e.fromSym.file}) -> ${e.toSym.qualifiedName} (${e.toSym.file})${tag}`);
+    }
+  }
+
+  if (delta.couplingChanges.length) {
+    console.log(`\n## Coupling Changes (${delta.couplingChanges.length})`);
+    for (const c of delta.couplingChanges.slice(0, Math.min(flags.limit, 20))) {
+      const fmtDelta = (d) => (d > 0 ? `+${d}` : `${d}`);
+      console.log(
+        `- ${c.sym.file}:${c.sym.lines} | ${c.sym.qualifiedName} | calls: ${c.prevCalls}->${c.nextCalls} (${fmtDelta(c.dCalls)}), calledBy: ${c.prevCalledBy}->${c.nextCalledBy} (${fmtDelta(c.dCalledBy)})`,
+      );
+    }
+  }
+
+  if (delta.addedSymbols.length) {
+    console.log(`\n## Added Symbols (+${delta.addedSymbols.length})`);
+    for (const s of delta.addedSymbols.slice(0, 15)) {
+      console.log(`- + ${formatSymbolLine(s)}`);
+    }
+  }
+
+  if (delta.removedSymbols.length) {
+    console.log(`\n## Removed Symbols (-${delta.removedSymbols.length})`);
+    for (const s of delta.removedSymbols.slice(0, 15)) {
+      console.log(`- - ${s.file}:${s.lines} | ${s.kind} | ${s.qualifiedName}`);
+    }
+  }
+
+  // Recommend impacted tests for all structurally changed symbols still present in current graph
+  if (currentGraph) {
+    const touchedMap = new Map();
+    for (const s of delta.addedSymbols) touchedMap.set(s.quarkPath, s);
+    for (const c of delta.couplingChanges) touchedMap.set(c.sym.quarkPath, c.sym);
+    for (const e of delta.addedEdges) {
+      touchedMap.set(e.fromSym.quarkPath, e.fromSym);
+      touchedMap.set(e.toSym.quarkPath, e.toSym);
+    }
+    const touchedSeeds = [...touchedMap.values()].filter((s) => !isTestFile(s.file));
+    if (touchedSeeds.length) {
+      const blast = computeBlastRadius(touchedSeeds, currentSymbols, currentGraph, {
+        maxDepth: 3,
+        direction: 'reverse',
+        includeAmbiguous: flags.includeAmbiguous,
+      });
+      if (blast.impactedTests.length) {
+        console.log(`\n## Recommended Tests (${blast.impactedTests.length})`);
+        for (const item of blast.impactedTests.slice(0, 20)) {
+          console.log(`- [hop ${item.hop}] ${item.sym.file}:${item.sym.lines} | ${item.sym.qualifiedName} (via ${item.via})`);
+        }
+      }
+    }
   }
 }
 
@@ -724,7 +1113,7 @@ async function main() {
     return;
   }
 
-  const knownCommands = new Set(['sync', 'map', 'find', 'refs', 'role', 'read', 'open', 'hook', 'setup']);
+  const knownCommands = new Set(['sync', 'map', 'find', 'refs', 'blast', 'path', 'focus', 'delta', 'role', 'read', 'open', 'hook', 'setup']);
   let command = 'sync';
   let rest = argv;
   if (argv[0] && knownCommands.has(argv[0])) {
@@ -739,6 +1128,10 @@ async function main() {
     case 'map': await cmdMap(positional, flags); break;
     case 'find': await cmdFind(positional, flags); break;
     case 'refs': await cmdRefs(positional, flags); break;
+    case 'blast': await cmdBlast(positional, flags); break;
+    case 'path': await cmdPath(positional, flags); break;
+    case 'focus': await cmdFocus(positional, flags); break;
+    case 'delta': await cmdDelta(positional, flags); break;
     case 'role': await cmdRole(positional, flags); break;
     case 'read': await cmdRead(positional, flags); break;
     case 'open': await cmdOpen(positional, flags); break;
