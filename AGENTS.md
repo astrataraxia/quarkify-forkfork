@@ -13,9 +13,13 @@ quarkify setup    # skills/analyze를 전역 에이전트 스킬 디렉터리(ag
 
 ## 타깃 저장소에서 AI 사용법
 
-- `quarkify map [--top N] [--include-tests]` — 모듈·진입점·핵심 허브·역할 요약 (프로덕션 우선, 테스트 분리)
+- `quarkify map [--top N] [--include-tests]` — 모듈·진입점·PageRank 핵심 허브·Cross-Module 브리지·역할 요약 (프로덕션 우선, 테스트 분리)
+- `quarkify focus <query> [--budget N] [--depth N]` — 연결 그래프·중심성 기반으로 지금 읽어야 할 최소 라인 구간 세트 제안
 - `quarkify find <query> [--kind k] [--role r]` — 심볼 위치(`file:Lstart-end`) 및 호출 빈도 검색
-- `quarkify refs <Container.Name|Name>` — 호출 대상(`calls`)과 역호출자(`called_by`)의 `file:Lstart-end` 출력
+- `quarkify refs <Container.Name|Name>` — 1-hop 호출 대상(`calls`)과 역호출자(`called_by`)의 `file:Lstart-end` 출력
+- `quarkify blast <Container.Name|Name> [--depth N] [--direction reverse|forward|both]` — N-hop 영향 범위, 영향 진입점 및 실행할 테스트 추천
+- `quarkify path <FromSymbol> <ToSymbol> [--depth N] [--undirected]` — 두 심볼 간 최단 호출 연결 경로 추적
+- `quarkify delta [baseRef]` — Git 기준 커밋 대비 추가/삭제된 연결(엣지), 결합도 변화, 추천 테스트 요약
 - `quarkify role [roleName]` — 역할 분포 또는 특정 역할 심볼 목록
 - `quarkify read <Container.Name|file:Lstart-end> [--context N]` — 해당 심볼의 라인 구간만 출력
 - `quarkify open [--print]` — `<repo>/.quarkify/output/index.html` 브라우저 실행 또는 경로 출력

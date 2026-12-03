@@ -30,27 +30,36 @@ quarkify setup    # AI 에이전트 전역 스킬 심볼릭 링크 연결 (Antig
 어느 프로젝트 루트에서든 바로 실행합니다. 모든 조회 명령은 필요 시 `.quarkify/`를 자동으로 증분 갱신합니다.
 
 ```bash
-# 1) 프로젝트 전체 구조 파악 (모듈, 진입점, 핵심 허브, 역할 분포 — 테스트 자동 분리)
+# 1) 프로젝트 전체 구조 파악 (모듈, 진입점, PageRank 핵심 흐름, Cross-Module 브리지, 역할 분포)
 quarkify map
 quarkify map --top 5
 quarkify map --include-tests
 
-# 2) 심볼 검색 (정확한 파일:라인 범위, 역할, calls/calledBy 수 출력)
+# 2) 작업 대상 주변의 '최소 읽기 세트' 제안 (연결 거리 + PageRank + 브리지 기반)
+quarkify focus CollectAsync --budget 8
+
+# 3) 심볼 검색 (정확한 파일:라인 범위, 역할, calls/calledBy 수 출력)
 quarkify find CollectAsync
 quarkify find route --role web_endpoint --kind fn
 
-# 3) 수정 전 영향 범위 추적 (호출 대상 calls + 역호출자 called_by)
+# 4) 수정 전 영향 범위 & 연결 경로 추적 (1-hop refs / N-hop blast + 테스트 추천 / 최단 경로 path)
 quarkify refs FavoriteEndpoints.GuardWriteAsync
+quarkify blast FavoriteEndpoints.GuardWriteAsync --depth 3
+quarkify path FavoriteEndpoints.GetFavorites Store.LoadAsync
 
-# 4) 역할별 심볼 조회
+# 5) 수정 후 연결 구조 변화 점검 (Git 기준 커밋 대비 신규/제거 엣지, 결합도 증감, 추천 테스트)
+quarkify delta
+quarkify delta main
+
+# 6) 역할별 심볼 조회
 quarkify role
 quarkify role data_access
 
-# 5) 파일 전체를 읽지 않고 해당 심볼 라인 구간만 읽기
+# 7) 파일 전체를 읽지 않고 해당 심볼 라인 구간만 읽기
 quarkify read StatusModel.PillFor
 quarkify read src/lib/server/db.ts:L48-59 --context 3
 
-# 6) 오프라인 HTML 위상 뷰어 열기 / 경로만 출력
+# 8) 오프라인 HTML 위상 뷰어 열기 / 경로만 출력
 quarkify open
 quarkify open --print
 ```
